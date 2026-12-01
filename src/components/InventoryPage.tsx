@@ -2,6 +2,7 @@ import { useMemo, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   ArrowUpCircle,
+  Download,
   Edit3,
   History,
   Loader2,
@@ -12,8 +13,10 @@ import {
   X,
 } from 'lucide-react';
 import {
+  adaptiveMutate,
   catatPengeluaranKas,
   generateCloudId,
+  generateLocalId,
   sesuaikanStokBahan,
   supabase,
   type BahanBaku,
@@ -21,10 +24,12 @@ import {
   type MenuItem,
 } from '../lib/supabase';
 import {
+  downloadCsv,
   formatDateTime,
   formatNumber,
   formatRupiah,
   getLowStockThreshold,
+  getSortableTimeMs,
   isLowStock,
 } from '../utils/format';
 import { ConfirmModal } from './ConfirmModal';
@@ -44,6 +49,7 @@ const UNIT_SUGGESTIONS = ['gram', 'ml', 'kg', 'liter', 'pcs', 'pack', 'botol', '
 interface BahanFormState {
   id: string | null;
   cloud_id: string | null;
+  local_id: number | null;
   nama: string;
   satuan: string;
   stok: string;
@@ -53,11 +59,28 @@ interface BahanFormState {
 const EMPTY_BAHAN: BahanFormState = {
   id: null,
   cloud_id: null,
+  local_id: null,
   nama: '',
   satuan: 'gram',
   stok: '',
   harga_modal_satuan: '',
 };
+
+function getLogDelta(log: LogStok): number {
+  return Number(log.jumlah_perubahan ?? log.perubahan ?? 0);
+}
+
+function getLogActivity(log: LogStok): string {
+  return (log.jenis_aktivitas ?? log.tipe ?? 'PENYESUAIAN').trim();
+}
+
+function getLogNote(log: LogStok): string {
+  return (log.catatan ?? log.keterangan ?? getLogActivity(log) ?? 'Perubahan stok').trim();
+}
+
+function getLogTime(log: LogStok): number {
+  return getSortableTimeMs(log.waktu ?? log.tanggal ?? log.created_at);
+}
 
 export function InventoryPage({
   userId,
@@ -113,7 +136,7 @@ export function InventoryPage({
     });
   }, [bahanBaku, searchQuery, stockFilter]);
 
-  const recentLogs = useMemo(() => logStok.slice(0, 8), [logStok]);
+  const recentLogs = useMemo(() => logStok.slice(0, 15), [logStok]);
 
   const negativeStockItems = useMemo(() => {
     const bahanNeg = bahanBaku
@@ -133,6 +156,98 @@ export function InventoryPage({
     return [...bahanNeg, ...menuNeg];
   }, [bahanBaku, menus]);
 
+  const handleExportStockCsv = () => {
+    const produkJadi = menus.filter((m) => m.is_produk_jadi || m.pakai_resep === false);
+    if (bahanBaku.length === 0 && produkJadi.length === 0) {
+      onNotify('info', 'Belum ada data stok bahan baku atau produk jadi untuk diekspor.');
+      return;
+    }
+
+    const headers = [
+      'Tipe Item',
+      'Nama Item',
+      'Sisa Stok',
+      'Satuan',
+      'Harga Modal / Satuan (Rp)',
+      'Nilai Aset (Rp)',
+      'Status Stok',
+    ];
+
+    const rows: (string | number)[][] = [];
+    for (const item of bahanBaku) {
+      const stok = Number(item.stok ?? 0);
+      const modal = Number(item.harga_modal_satuan ?? 0);
+      const status =
+        stok < 0
+          ? 'Stok Minus (Selisih Offline)'
+          : isLowStock(stok, item.satuan)
+            ? 'Stok Menipis'
+            : 'Aman';
+      rows.push([
+        'Bahan Baku',
+        item.nama,
+        stok,
+        item.satuan || 'unit',
+        modal,
+        Math.round(stok * modal),
+        status,
+      ]);
+    }
+
+    for (const m of produkJadi) {
+      const stok = Number(m.stok_langsung ?? 0);
+      const hpp = Number(m.hpp ?? 0);
+      const status =
+        stok < 0 ? 'Stok Minus (Selisih Offline)' : stok <= 5 ? 'Stok Menipis' : 'Aman';
+      rows.push([
+        'Produk Jadi',
+        m.nama,
+        stok,
+        'pcs',
+        hpp,
+        Math.round(stok * hpp),
+        status,
+      ]);
+    }
+
+    const stamp = new Date().toISOString().slice(0, 10);
+    downloadCsv(`laporan-stok-qilo-${stamp}.csv`, headers, rows);
+    onNotify('success', `Berhasil mengekspor ${rows.length} item stok ke CSV.`);
+  };
+
+  const handleExportLogStokCsv = () => {
+    if (logStok.length === 0) {
+      onNotify('info', 'Belum ada riwayat pergerakan stok untuk diekspor.');
+      return;
+    }
+
+    const headers = [
+      'Waktu',
+      'Nama Item',
+      'Jenis Aktivitas',
+      'Perubahan',
+      'Stok Sebelum',
+      'Stok Sesudah',
+      'Oleh',
+      'Catatan',
+    ];
+
+    const rows = logStok.map((log) => [
+      formatDateTime(getLogTime(log)),
+      log.nama_item || '-',
+      getLogActivity(log),
+      getLogDelta(log),
+      log.stok_sebelum ?? '-',
+      log.stok_sesudah ?? '-',
+      log.oleh || '-',
+      getLogNote(log),
+    ]);
+
+    const stamp = new Date().toISOString().slice(0, 10);
+    downloadCsv(`log-pergerakan-stok-qilo-${stamp}.csv`, headers, rows);
+    onNotify('success', `Berhasil mengekspor ${logStok.length} baris log stok ke CSV.`);
+  };
+
   const openAddModal = () => {
     setForm(EMPTY_BAHAN);
     setFormOpen(true);
@@ -142,6 +257,7 @@ export function InventoryPage({
     setForm({
       id: item.id,
       cloud_id: item.cloud_id ?? null,
+      local_id: item.local_id ?? null,
       nama: item.nama || '',
       satuan: item.satuan || 'gram',
       stok: String(item.stok ?? 0),
@@ -174,22 +290,25 @@ export function InventoryPage({
     try {
       const existingItem = form.id ? bahanBaku.find((b) => b.id === form.id) : undefined;
       const cloudId = form.cloud_id || existingItem?.cloud_id || generateCloudId();
+      const localId = form.local_id || existingItem?.local_id || generateLocalId();
       const targetId = form.id ?? cloudId;
+      const nowIso = new Date().toISOString();
 
       if (form.id && existingItem && stok !== Number(existingItem.stok ?? 0)) {
         const delta = stok - Number(existingItem.stok ?? 0);
-        const { error: updateErr } = await supabase
-          .from('bahan_baku')
-          .update({
+        await adaptiveMutate(
+          'update',
+          'bahan_baku',
+          {
             cloud_id: cloudId,
+            local_id: localId,
             nama,
             satuan,
             harga_modal_satuan: hargaModal,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', form.id)
-          .eq('user_id', userId);
-        if (updateErr) throw updateErr;
+            updated_at: nowIso,
+          },
+          { eq: { id: form.id, user_id: userId } }
+        );
 
         await sesuaikanStokBahan({
           userId,
@@ -200,19 +319,22 @@ export function InventoryPage({
           keterangan: `Penyesuaian stok "${nama}" dari Web Backoffice`,
         });
       } else {
-        const payload = {
-          id: targetId,
-          cloud_id: cloudId,
-          user_id: userId,
-          nama,
-          satuan,
-          stok,
-          harga_modal_satuan: hargaModal,
-          updated_at: new Date().toISOString(),
-        };
-
-        const { error } = await supabase.from('bahan_baku').upsert(payload, { onConflict: 'id' });
-        if (error) throw error;
+        await adaptiveMutate(
+          'upsert',
+          'bahan_baku',
+          {
+            id: targetId,
+            cloud_id: cloudId,
+            local_id: localId,
+            user_id: userId,
+            nama,
+            satuan,
+            stok,
+            harga_modal_satuan: hargaModal,
+            updated_at: nowIso,
+          },
+          { onConflict: 'id' }
+        );
       }
 
       await onRefresh();
@@ -273,9 +395,11 @@ export function InventoryPage({
         try {
           await catatPengeluaranKas({
             userId,
-            kategori: 'Kulakan Bahan Baku',
+            kategori: 'BAHAN',
             keterangan: `Kulakan ${restockTarget.nama} (+${formatNumber(restockPreview.addedStock)} ${restockTarget.satuan})`,
             jumlah: restockPreview.totalKulakan,
+            oleh: 'Owner (Backoffice)',
+            waktu: Date.now(),
             cloudId: generateCloudId(),
           });
         } catch (kasErr: unknown) {
@@ -326,24 +450,35 @@ export function InventoryPage({
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-[#0F172A] tracking-tight">
             Inventory Stok Bahan Baku
           </h1>
           <p className="text-sm text-[#475569] mt-1">
-            Pantau sisa bahan baku, nilai aset inventori, serta restock cepat dengan rata-rata harga modal otomatis.
+            Pantau sisa bahan baku, nilai aset inventori, restock cepat, dan ekspor laporan stok CSV.
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={openAddModal}
-          className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#00A2E8] hover:bg-[#008AC7] text-white text-sm font-semibold rounded-xl transition-colors whitespace-nowrap shrink-0 self-start sm:self-auto"
-        >
-          <Plus className="w-4 h-4" />
-          Tambah Bahan Baku
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5 self-start lg:self-auto">
+          <button
+            type="button"
+            onClick={handleExportStockCsv}
+            className="inline-flex items-center gap-2 px-3.5 py-2.5 bg-white hover:bg-[#E8F7FE] text-[#0077AD] border border-[#CBD9E6] text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap"
+          >
+            <Download className="w-4 h-4 text-[#00A2E8]" />
+            Ekspor Stok CSV
+          </button>
+
+          <button
+            type="button"
+            onClick={openAddModal}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#00A2E8] hover:bg-[#008AC7] text-white text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap shrink-0"
+          >
+            <Plus className="w-4 h-4" />
+            Tambah Bahan Baku
+          </button>
+        </div>
       </div>
 
       {/* Negative Stock Offline Warning Card */}
@@ -559,7 +694,7 @@ export function InventoryPage({
       {/* Real-time Stock Movement Log */}
       {recentLogs.length > 0 && (
         <section className="bg-white border border-[#DCE7F0] rounded-2xl overflow-hidden">
-          <div className="px-5 py-4 border-b border-[#E6EEF5] flex items-center justify-between gap-3">
+          <div className="px-5 py-4 border-b border-[#E6EEF5] flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
               <History className="w-4 h-4 text-[#00A2E8]" />
               <div>
@@ -567,29 +702,52 @@ export function InventoryPage({
                   Log Pergerakan Stok Real-Time
                 </h2>
                 <p className="text-xs text-[#64748B]">
-                  Catatan otomatis pemakaian resep kasir &amp; kulakan multi-perangkat
+                  Catatan otomatis pemakaian resep kasir, kulakan, &amp; pengembalian void ({logStok.length} riwayat)
                 </p>
               </div>
             </div>
+            <button
+              type="button"
+              onClick={handleExportLogStokCsv}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#0077AD] bg-[#F4F8FB] hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-lg transition-colors whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Ekspor Log CSV
+            </button>
           </div>
           <div className="divide-y divide-[#EAF1F7]">
             {recentLogs.map((log) => {
-              const delta = Number(log.perubahan ?? 0);
-              const ts = log.tanggal ?? log.created_at ?? null;
+              const delta = getLogDelta(log);
+              const ts = getLogTime(log);
+              const activity = getLogActivity(log);
               return (
                 <div
                   key={log.id}
                   className="px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs hover:bg-[#F4F8FB] transition-colors"
                 >
                   <div className="min-w-0">
-                    <span className="font-semibold text-[#0F172A] text-sm block truncate">
-                      {log.nama_item || 'Penyesuaian Stok'}
-                    </span>
-                    <span className="text-[#64748B] block truncate">
-                      {log.keterangan || log.tipe || 'Perubahan stok'}
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-[#0F172A] text-sm truncate">
+                        {log.nama_item || 'Penyesuaian Stok'}
+                      </span>
+                      <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-[#F4F8FB] border border-[#DCE7F0] text-[#0077AD] rounded">
+                        {activity}
+                      </span>
+                    </div>
+                    <span className="text-[#64748B] block truncate mt-0.5">
+                      {getLogNote(log)}
+                      {log.oleh ? ` · Oleh: ${log.oleh}` : ''}
                     </span>
                   </div>
                   <div className="flex items-center gap-4 shrink-0">
+                    {log.stok_sebelum !== undefined &&
+                      log.stok_sebelum !== null &&
+                      log.stok_sesudah !== undefined &&
+                      log.stok_sesudah !== null && (
+                        <span className="font-mono text-[11px] text-[#64748B]">
+                          {formatNumber(log.stok_sebelum)} → {formatNumber(log.stok_sesudah)}
+                        </span>
+                      )}
                     <span
                       className={`font-mono tabular-nums font-bold text-sm ${
                         delta >= 0 ? 'text-emerald-700' : 'text-red-600'
@@ -597,12 +755,8 @@ export function InventoryPage({
                     >
                       {delta >= 0 ? `+${formatNumber(delta)}` : formatNumber(delta)}
                     </span>
-                    {ts && (
-                      <span className="font-mono text-[#64748B]">
-                        {typeof ts === 'number'
-                          ? formatDateTime(ts)
-                          : formatDateTime(Date.parse(String(ts)))}
-                      </span>
+                    {ts > 0 && (
+                      <span className="font-mono text-[#64748B]">{formatDateTime(ts)}</span>
                     )}
                   </div>
                 </div>
@@ -820,7 +974,7 @@ export function InventoryPage({
                   />
                   <span className="text-xs text-[#475569] leading-relaxed">
                     Catat sebagai <span className="font-semibold text-[#0F172A]">Pengeluaran Kas Kulakan</span>{' '}
-                    ({formatRupiah(restockPreview.totalKulakan)}) dengan <code className="font-mono">cloud_id</code>.
+                    ({formatRupiah(restockPreview.totalKulakan)}) dengan <code className="font-mono">cloud_id</code> &amp; <code className="font-mono">local_id</code>.
                   </span>
                 </label>
 

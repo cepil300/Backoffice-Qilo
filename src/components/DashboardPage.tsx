@@ -1,6 +1,7 @@
 import { useMemo, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
+  Ban,
   Calendar,
   Clock,
   Download,
@@ -8,40 +9,60 @@ import {
   PlusCircle,
   Receipt,
   Search,
-  X,
+  Trash2,
   TrendingUp,
-  Wallet,
-  ShoppingBag,
-  Layers,
   UserCheck,
+  Wallet,
+  Layers,
+  X,
+  ReceiptText,
 } from 'lucide-react';
 import {
+  adaptiveMutate,
   catatPengeluaranKas,
   generateCloudId,
+  insertLogStok,
+  sesuaikanStokBahan,
+  sesuaikanStokMenu,
+  supabase,
+  type AddOn,
   type BahanBaku,
   type HoldOrder,
   type MenuItem,
+  type PengeluaranKas,
+  type ResepAddOn,
+  type ResepMenu,
   type ShiftKasir,
   type Transaksi,
+  type WasteLog,
 } from '../lib/supabase';
 import {
   downloadCsv,
   formatDateKey,
   formatDateTime,
+  formatElapsedDuration,
   formatNumber,
   formatRupiah,
+  getSortableTimeMs,
   normalizeTimestamp,
   parseTransaksiItems,
 } from '../utils/format';
+import { ConfirmModal } from './ConfirmModal';
 import { SalesChart, type DailySalesPoint } from './SalesChart';
 
 type TimeRange = 'today' | '7d' | 'month' | 'all' | 'custom';
+type DashboardSubTab = 'transaksi' | 'pengeluaran' | 'shift';
 
 interface DashboardPageProps {
   userId?: string;
   transaksi: Transaksi[];
+  pengeluaranKas?: PengeluaranKas[];
+  wasteLog?: WasteLog[];
   bahanBaku?: BahanBaku[];
   menus?: MenuItem[];
+  resepMenu?: ResepMenu[];
+  addOns?: AddOn[];
+  resepAddOn?: ResepAddOn[];
   shiftKasir?: ShiftKasir[];
   holdOrders?: HoldOrder[];
   loading: boolean;
@@ -55,6 +76,13 @@ const TIME_RANGES: { id: TimeRange; label: string }[] = [
   { id: 'month', label: 'Bulan Ini' },
   { id: 'all', label: 'Semua Waktu' },
   { id: 'custom', label: 'Rentang Tanggal' },
+];
+
+const EXPENSE_CATEGORIES: Array<{ value: string; label: string }> = [
+  { value: 'OPERASIONAL', label: 'OPERASIONAL — Listrik, Air, Operasional Kedai' },
+  { value: 'BAHAN', label: 'BAHAN — Kulakan Bahan Baku / Es Batu' },
+  { value: 'GAJI', label: 'GAJI — Gaji & Bonus Karyawan' },
+  { value: 'LAINNYA', label: 'LAINNYA — Pengeluaran Lain-Lain' },
 ];
 
 function toLocalDateInput(date: Date): string {
@@ -73,19 +101,36 @@ function parseLocalDateBoundary(dateStr: string, endOfDay: boolean): number | nu
     : new Date(y, m - 1, d, 0, 0, 0, 0).getTime();
 }
 
-const EXPENSE_CATEGORIES = [
-  'Kulakan Bahan Baku',
-  'Operasional Kedai',
-  'Listrik & Air',
-  'Gaji & Bonus',
-  'Lainnya',
-];
+function getExpenseAmount(p: PengeluaranKas): number {
+  return Number(p.jumlah ?? p.nominal ?? 0);
+}
+
+function getExpenseCategory(p: PengeluaranKas): string {
+  return (p.kategori_pengeluaran ?? p.kategori_kas ?? p.kategori ?? 'OPERASIONAL').trim();
+}
+
+function getExpenseActor(p: PengeluaranKas): string {
+  return (p.oleh ?? p.nama_kasir ?? 'Kasir').trim();
+}
+
+function getExpenseTime(p: PengeluaranKas): number {
+  return getSortableTimeMs(p.waktu ?? p.tanggal ?? p.created_at);
+}
+
+function getWasteLoss(w: WasteLog): number {
+  return Number(w.total_kerugian ?? w.estimasi_kerugian ?? 0);
+}
 
 export function DashboardPage({
   userId,
   transaksi,
+  pengeluaranKas = [],
+  wasteLog = [],
   bahanBaku = [],
   menus = [],
+  resepMenu = [],
+  addOns = [],
+  resepAddOn = [],
   shiftKasir = [],
   holdOrders = [],
   loading,
@@ -99,18 +144,30 @@ export function DashboardPage({
     return toLocalDateInput(d);
   });
   const [customEnd, setCustomEnd] = useState<string>(() => toLocalDateInput(new Date()));
+  const [subTab, setSubTab] = useState<DashboardSubTab>('transaksi');
   const [searchQuery, setSearchQuery] = useState('');
   const [paymentFilter, setPaymentFilter] = useState<string>('ALL');
   const [selectedReceipt, setSelectedReceipt] = useState<Transaksi | null>(null);
 
-  // Cash Expense Modal
+  // Void Transaction state inside Receipt Modal
+  const [voidMode, setVoidMode] = useState(false);
+  const [voidReason, setVoidReason] = useState('');
+  const [voiding, setVoiding] = useState(false);
+
+  // Cash Expense Modal & Delete state
   const [expenseOpen, setExpenseOpen] = useState(false);
-  const [expenseKategori, setExpenseKategori] = useState('Operasional Kedai');
+  const [expenseKategori, setExpenseKategori] = useState('OPERASIONAL');
   const [expenseKeterangan, setExpenseKeterangan] = useState('');
   const [expenseJumlah, setExpenseJumlah] = useState('');
   const [savingExpense, setSavingExpense] = useState(false);
+  const [deleteExpenseTarget, setDeleteExpenseTarget] = useState<PengeluaranKas | null>(null);
+  const [deletingExpense, setDeletingExpense] = useState(false);
 
-  const rangeFiltered = useMemo(() => {
+  // Hold Order Delete state
+  const [deleteHoldTarget, setDeleteHoldTarget] = useState<HoldOrder | null>(null);
+  const [deletingHold, setDeletingHold] = useState(false);
+
+  const isInRange = useMemo(() => {
     const now = new Date();
     const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
     const startOf7Days = startOfToday - 6 * 24 * 60 * 60 * 1000;
@@ -127,9 +184,8 @@ export function DashboardPage({
         ? parseLocalDateBoundary(customStart, true)
         : rawEndMs;
 
-    return transaksi.filter((t) => {
+    return (ms: number): boolean => {
       if (range === 'all') return true;
-      const ms = normalizeTimestamp(t.tanggal);
       if (!ms) return false;
       if (range === 'today') return ms >= startOfToday;
       if (range === '7d') return ms >= startOf7Days;
@@ -140,8 +196,32 @@ export function DashboardPage({
         return true;
       }
       return true;
-    });
-  }, [transaksi, range, customStart, customEnd]);
+    };
+  }, [range, customStart, customEnd]);
+
+  const rangeFiltered = useMemo(
+    () => transaksi.filter((t) => isInRange(normalizeTimestamp(t.tanggal))),
+    [transaksi, isInRange]
+  );
+
+  const rangePengeluaran = useMemo(
+    () => pengeluaranKas.filter((p) => isInRange(getExpenseTime(p))),
+    [pengeluaranKas, isInRange]
+  );
+
+  const rangeWaste = useMemo(
+    () =>
+      wasteLog.filter((w) => isInRange(getSortableTimeMs(w.waktu ?? w.tanggal ?? w.created_at))),
+    [wasteLog, isInRange]
+  );
+
+  const rangeShifts = useMemo(
+    () =>
+      shiftKasir.filter((s) =>
+        isInRange(getSortableTimeMs(s.waktu_buka ?? s.updated_at ?? s.created_at))
+      ),
+    [shiftKasir, isInRange]
+  );
 
   const paymentMethods = useMemo(() => {
     const set = new Set<string>();
@@ -161,25 +241,42 @@ export function DashboardPage({
       return (
         (t.nomor_struk || '').toLowerCase().includes(q) ||
         (t.nama_kasir || '').toLowerCase().includes(q) ||
+        (t.nama_pelanggan || '').toLowerCase().includes(q) ||
         (t.metode_bayar || '').toLowerCase().includes(q)
       );
     });
   }, [rangeFiltered, paymentFilter, searchQuery]);
 
   const metrics = useMemo(() => {
-    let omzet = 0;
+    let omzetBersih = 0;
     let hpp = 0;
+    let activeCount = 0;
+    let voidCount = 0;
+
     for (const t of rangeFiltered) {
-      omzet += Number(t.total_bayar ?? 0);
+      if (t.is_void) {
+        voidCount += 1;
+        continue;
+      }
+      activeCount += 1;
+      omzetBersih += Number(t.total_bayar ?? 0);
       hpp += Number(t.total_hpp ?? 0);
     }
+
+    const totalPengeluaran = rangePengeluaran.reduce((acc, p) => acc + getExpenseAmount(p), 0);
+    const totalWaste = rangeWaste.reduce((acc, w) => acc + getWasteLoss(w), 0);
+    const labaBersih = omzetBersih - hpp - totalPengeluaran - totalWaste;
+
     return {
-      omzet,
+      omzetBersih,
       hpp,
-      laba: omzet - hpp,
-      count: rangeFiltered.length,
+      totalPengeluaran,
+      totalWaste,
+      labaBersih,
+      activeCount,
+      voidCount,
     };
-  }, [rangeFiltered]);
+  }, [rangeFiltered, rangePengeluaran, rangeWaste]);
 
   const activeShifts = useMemo(() => {
     return shiftKasir.filter((s) => {
@@ -218,6 +315,7 @@ export function DashboardPage({
   const dailySeries = useMemo<DailySalesPoint[]>(() => {
     const map = new Map<string, DailySalesPoint>();
     for (const t of rangeFiltered) {
+      if (t.is_void) continue;
       const key = formatDateKey(t.tanggal);
       if (!key) continue;
       const existing = map.get(key) ?? { dateKey: key, omzet: 0, laba: 0, count: 0 };
@@ -231,7 +329,10 @@ export function DashboardPage({
     return Array.from(map.values()).sort((a, b) => a.dateKey.localeCompare(b.dateKey));
   }, [rangeFiltered]);
 
-  const handleExportCsv = () => {
+  const rangeSlug =
+    range === 'custom' ? `${customStart || 'awal'}-sd-${customEnd || 'akhir'}` : range;
+
+  const handleExportTransaksiCsv = () => {
     if (tableRows.length === 0) {
       onNotify('info', 'Tidak ada data transaksi untuk diekspor pada filter ini.');
       return;
@@ -241,33 +342,98 @@ export function DashboardPage({
       'Nomor Struk',
       'Waktu',
       'Kasir',
+      'Pelanggan',
       'Metode Bayar',
-      'Total Omzet (Rp)',
-      'Total HPP (Rp)',
-      'Laba Bersih (Rp)',
+      'Subtotal',
+      'Diskon',
+      'Pajak',
+      'Service',
+      'Total Bayar',
+      'Total Modal',
+      'Laba Kotor',
+      'Status Void',
     ];
 
     const rows = tableRows.map((t) => {
-      const bayar = Number(t.total_bayar ?? 0);
-      const hpp = Number(t.total_hpp ?? 0);
+      const totalBayar = Number(t.total_bayar ?? 0);
+      const totalModal = Number(t.total_hpp ?? 0);
+      const diskon = Number(t.diskon ?? 0);
+      const pajak = Number(t.pajak ?? 0);
+      const service = Number(t.service ?? 0);
+      const subtotal = Number(t.subtotal ?? totalBayar + diskon - pajak - service);
+      const labaKotor = t.is_void ? 0 : totalBayar - totalModal;
+      const statusVoid = t.is_void
+        ? `VOID${t.alasan_void ? ` (${t.alasan_void})` : ''}`
+        : 'AKTIF';
+
       return [
         t.nomor_struk || t.id,
         formatDateTime(t.tanggal),
         t.nama_kasir || '-',
+        t.nama_pelanggan || '-',
         t.metode_bayar || '-',
-        bayar,
-        hpp,
-        bayar - hpp,
+        subtotal,
+        diskon,
+        pajak,
+        service,
+        totalBayar,
+        totalModal,
+        labaKotor,
+        statusVoid,
       ];
     });
 
     const stamp = new Date().toISOString().slice(0, 10);
-    const rangeSlug =
-      range === 'custom'
-        ? `${customStart || 'awal'}-sd-${customEnd || 'akhir'}`
-        : range;
-    downloadCsv(`laporan-penjualan-qilo-${rangeSlug}-${stamp}.csv`, headers, rows);
+    downloadCsv(`laporan-transaksi-qilo-${rangeSlug}-${stamp}.csv`, headers, rows);
     onNotify('success', `Berhasil mengekspor ${tableRows.length} transaksi ke CSV.`);
+  };
+
+  const handleExportPengeluaranCsv = () => {
+    if (rangePengeluaran.length === 0) {
+      onNotify('info', 'Tidak ada pengeluaran kas untuk diekspor pada rentang ini.');
+      return;
+    }
+    const headers = ['Waktu', 'Kategori', 'Keterangan', 'Jumlah (Rp)', 'Oleh'];
+    const rows = rangePengeluaran.map((p) => [
+      formatDateTime(getExpenseTime(p)),
+      getExpenseCategory(p),
+      p.keterangan || '-',
+      getExpenseAmount(p),
+      getExpenseActor(p),
+    ]);
+    const stamp = new Date().toISOString().slice(0, 10);
+    downloadCsv(`pengeluaran-kas-qilo-${rangeSlug}-${stamp}.csv`, headers, rows);
+    onNotify('success', `Berhasil mengekspor ${rangePengeluaran.length} pengeluaran kas ke CSV.`);
+  };
+
+  const handleExportShiftCsv = () => {
+    if (rangeShifts.length === 0) {
+      onNotify('info', 'Tidak ada data shift kasir untuk diekspor pada rentang ini.');
+      return;
+    }
+    const headers = [
+      'Kasir',
+      'Status',
+      'Waktu Buka',
+      'Waktu Tutup',
+      'Modal Awal (Rp)',
+      'Total Penjualan (Rp)',
+      'Selisih Kas (Rp)',
+      'Catatan',
+    ];
+    const rows = rangeShifts.map((s) => [
+      s.nama_kasir || '-',
+      s.status || (s.waktu_tutup ? 'CLOSED' : 'OPEN'),
+      formatDateTime(s.waktu_buka),
+      s.waktu_tutup ? formatDateTime(s.waktu_tutup) : '-',
+      Number(s.modal_awal ?? 0),
+      Number(s.total_penjualan ?? 0),
+      Number(s.selisih_kas ?? 0),
+      s.catatan || '-',
+    ]);
+    const stamp = new Date().toISOString().slice(0, 10);
+    downloadCsv(`shift-kasir-qilo-${rangeSlug}-${stamp}.csv`, headers, rows);
+    onNotify('success', `Berhasil mengekspor ${rangeShifts.length} riwayat shift ke CSV.`);
   };
 
   const handleSaveExpense = async (e: FormEvent) => {
@@ -293,6 +459,8 @@ export function DashboardPage({
         kategori: expenseKategori,
         keterangan: ket,
         jumlah,
+        oleh: 'Owner (Backoffice)',
+        waktu: Date.now(),
         cloudId: generateCloudId(),
         shiftId: activeShifts[0]?.id ?? null,
       });
@@ -310,6 +478,263 @@ export function DashboardPage({
     }
   };
 
+  const handleConfirmDeleteExpense = async () => {
+    if (!deleteExpenseTarget || !userId) return;
+    setDeletingExpense(true);
+    try {
+      const { error } = await supabase
+        .from('pengeluaran_kas')
+        .delete()
+        .eq('id', deleteExpenseTarget.id)
+        .eq('user_id', userId);
+      if (error) throw error;
+
+      if (onRefresh) await onRefresh();
+      onNotify('success', `Pengeluaran "${deleteExpenseTarget.keterangan}" berhasil dihapus.`);
+      setDeleteExpenseTarget(null);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal menghapus pengeluaran kas.';
+      onNotify('error', msg);
+    } finally {
+      setDeletingExpense(false);
+    }
+  };
+
+  const handleConfirmDeleteHold = async () => {
+    if (!deleteHoldTarget || !userId) return;
+    setDeletingHold(true);
+    try {
+      const { error } = await supabase
+        .from('hold_orders')
+        .delete()
+        .eq('id', deleteHoldTarget.id)
+        .eq('user_id', userId);
+      if (error) throw error;
+
+      if (onRefresh) await onRefresh();
+      onNotify(
+        'success',
+        `Pesanan aktif "${deleteHoldTarget.nama_pelanggan || deleteHoldTarget.nomor_meja || deleteHoldTarget.meja || 'Hold Order'}" berhasil dibatalkan.`
+      );
+      setDeleteHoldTarget(null);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal menghapus pesanan aktif.';
+      onNotify('error', msg);
+    } finally {
+      setDeletingHold(false);
+    }
+  };
+
+  const handleVoidTransaction = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!selectedReceipt || !userId || selectedReceipt.is_void) return;
+
+    const reason = voidReason.trim();
+    if (!reason) {
+      onNotify('error', 'Alasan pembatalan (void) wajib diisi.');
+      return;
+    }
+
+    setVoiding(true);
+    try {
+      const nowIso = new Date().toISOString();
+      await adaptiveMutate(
+        'update',
+        'transaksi',
+        {
+          is_void: true,
+          alasan_void: reason,
+          updated_at: nowIso,
+        },
+        { eq: { id: selectedReceipt.id, user_id: userId } }
+      );
+
+      const { items } = parseTransaksiItems(selectedReceipt.items_json);
+      const strukLabel = selectedReceipt.nomor_struk || selectedReceipt.id;
+      let restoredCount = 0;
+
+      // Track live running balances per entity during this void batch for accurate log_stok
+      const bahanStockMap = new Map<string, number>();
+      bahanBaku.forEach((b) => bahanStockMap.set(b.id, Number(b.stok ?? 0)));
+      const menuStockMap = new Map<string, number>();
+      menus.forEach((m) => menuStockMap.set(m.id, Number(m.stok_langsung ?? 0)));
+
+      for (const item of items) {
+        const matchedMenu = menus.find(
+          (m) =>
+            (item.menu_id && m.id === item.menu_id) ||
+            (item.menu_local_id && m.local_id === item.menu_local_id) ||
+            m.nama.trim().toLowerCase() === item.nama.trim().toLowerCase()
+        );
+
+        const isDirectProduct =
+          item.pakai_resep === false ||
+          matchedMenu?.pakai_resep === false ||
+          (matchedMenu?.is_produk_jadi === true && matchedMenu?.pakai_resep !== true);
+
+        if (isDirectProduct && matchedMenu) {
+          const prevStock = menuStockMap.get(matchedMenu.id) ?? Number(matchedMenu.stok_langsung ?? 0);
+          const nextStock = prevStock + item.qty;
+          menuStockMap.set(matchedMenu.id, nextStock);
+
+          await sesuaikanStokMenu({
+            userId,
+            menuId: matchedMenu.id,
+            delta: item.qty,
+            cloudId: generateCloudId(),
+            keterangan: `Void transaksi ${strukLabel}: ${reason}`,
+            jenisAktivitas: 'PENYESUAIAN',
+            skipLog: true,
+          });
+
+          await insertLogStok({
+            userId,
+            menuId: matchedMenu.id,
+            menuLocalId: matchedMenu.local_id ?? null,
+            namaItem: matchedMenu.nama,
+            satuan: 'pcs',
+            jenisAktivitas: 'PENYESUAIAN',
+            jumlahPerubahan: item.qty,
+            stokSebelum: prevStock,
+            stokSesudah: nextStock,
+            oleh: 'Owner (Backoffice)',
+            keterangan: `Pengembalian stok void ${strukLabel}: ${reason}`,
+          });
+          restoredCount += 1;
+        } else {
+          const matchingRecipes = resepMenu.filter(
+            (r) =>
+              (matchedMenu && r.menu_id && r.menu_id === matchedMenu.id) ||
+              (matchedMenu?.local_id && r.menu_local_id === matchedMenu.local_id) ||
+              (item.menu_local_id && r.menu_local_id === item.menu_local_id)
+          );
+
+          for (const recipe of matchingRecipes) {
+            const takaran = Number(recipe.jumlah ?? recipe.jumlah_pakai ?? recipe.takaran ?? 0);
+            if (takaran <= 0) continue;
+
+            const bahan = bahanBaku.find(
+              (b) =>
+                (recipe.bahan_id && b.id === recipe.bahan_id) ||
+                (recipe.bahan_baku_id && b.id === recipe.bahan_baku_id) ||
+                (recipe.bahan_local_id && b.local_id === recipe.bahan_local_id)
+            );
+            if (!bahan) continue;
+
+            const restoreQty = takaran * item.qty;
+            const prevStock = bahanStockMap.get(bahan.id) ?? Number(bahan.stok ?? 0);
+            const nextStock = prevStock + restoreQty;
+            bahanStockMap.set(bahan.id, nextStock);
+
+            await sesuaikanStokBahan({
+              userId,
+              bahanId: bahan.id,
+              delta: restoreQty,
+              cloudId: generateCloudId(),
+              keterangan: `Void transaksi ${strukLabel}: ${reason}`,
+              jenisAktivitas: 'PENYESUAIAN',
+              skipLog: true,
+            });
+
+            await insertLogStok({
+              userId,
+              bahanId: bahan.id,
+              bahanLocalId: bahan.local_id ?? null,
+              menuId: matchedMenu?.id ?? null,
+              menuLocalId: matchedMenu?.local_id ?? null,
+              namaItem: bahan.nama,
+              satuan: bahan.satuan,
+              jenisAktivitas: 'PENYESUAIAN',
+              jumlahPerubahan: restoreQty,
+              stokSebelum: prevStock,
+              stokSesudah: nextStock,
+              oleh: 'Owner (Backoffice)',
+              keterangan: `Pengembalian resep void ${strukLabel} (${item.nama}): ${reason}`,
+            });
+            restoredCount += 1;
+          }
+        }
+
+        // Restore Add-on ingredient stock if present
+        if (item.add_ons && item.add_ons.length > 0) {
+          for (const ao of item.add_ons) {
+            const matchedAo = addOns.find(
+              (a) =>
+                (ao.add_on_id && a.id === ao.add_on_id) ||
+                (ao.id && a.id === ao.id) ||
+                (ao.add_on_local_id && a.local_id === ao.add_on_local_id) ||
+                a.nama.trim().toLowerCase() === ao.nama.trim().toLowerCase()
+            );
+            const aoRecipes = resepAddOn.filter(
+              (ra) =>
+                (matchedAo && ra.add_on_id && ra.add_on_id === matchedAo.id) ||
+                (matchedAo?.local_id && ra.add_on_local_id === matchedAo.local_id) ||
+                (ao.add_on_local_id && ra.add_on_local_id === ao.add_on_local_id)
+            );
+            for (const ra of aoRecipes) {
+              const takaran = Number(ra.jumlah ?? ra.jumlah_pakai ?? ra.takaran ?? 0);
+              if (takaran <= 0) continue;
+              const bahan = bahanBaku.find(
+                (b) =>
+                  (ra.bahan_id && b.id === ra.bahan_id) ||
+                  (ra.bahan_baku_id && b.id === ra.bahan_baku_id) ||
+                  (ra.bahan_local_id && b.local_id === ra.bahan_local_id)
+              );
+              if (!bahan) continue;
+              const restoreQty = takaran * (ao.qty ?? 1) * item.qty;
+              const prevStock = bahanStockMap.get(bahan.id) ?? Number(bahan.stok ?? 0);
+              const nextStock = prevStock + restoreQty;
+              bahanStockMap.set(bahan.id, nextStock);
+
+              await sesuaikanStokBahan({
+                userId,
+                bahanId: bahan.id,
+                delta: restoreQty,
+                cloudId: generateCloudId(),
+                keterangan: `Void add-on ${ao.nama} (${strukLabel})`,
+                jenisAktivitas: 'PENYESUAIAN',
+                skipLog: true,
+              });
+
+              await insertLogStok({
+                userId,
+                bahanId: bahan.id,
+                bahanLocalId: bahan.local_id ?? null,
+                namaItem: bahan.nama,
+                satuan: bahan.satuan,
+                jenisAktivitas: 'PENYESUAIAN',
+                jumlahPerubahan: restoreQty,
+                stokSebelum: prevStock,
+                stokSesudah: nextStock,
+                oleh: 'Owner (Backoffice)',
+                keterangan: `Pengembalian add-on void ${strukLabel} (${ao.nama}): ${reason}`,
+              });
+              restoredCount += 1;
+            }
+          }
+        }
+      }
+
+      if (onRefresh) await onRefresh();
+      setSelectedReceipt((prev) =>
+        prev ? { ...prev, is_void: true, alasan_void: reason, updated_at: nowIso } : null
+      );
+      setVoidMode(false);
+      setVoidReason('');
+      onNotify(
+        'success',
+        restoredCount > 0
+          ? `Transaksi ${strukLabel} dibatalkan (Void) & ${restoredCount} komponen stok dikembalikan.`
+          : `Transaksi ${strukLabel} berhasil dibatalkan (Void).`
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal membatalkan transaksi.';
+      onNotify('error', msg);
+    } finally {
+      setVoiding(false);
+    }
+  };
+
   const parsedReceipt = useMemo(() => {
     if (!selectedReceipt) return null;
     return parseTransaksiItems(selectedReceipt.items_json);
@@ -324,7 +749,7 @@ export function DashboardPage({
             Dashboard &amp; Laporan Keuangan
           </h1>
           <p className="text-sm text-[#475569] mt-1">
-            Ringkasan omzet, modal HPP, laba bersih, dan riwayat struk kasir secara real-time.
+            Ringkasan omzet bersih, HPP, pengeluaran kas, waste, laba bersih, dan pesanan aktif real-time.
           </p>
         </div>
 
@@ -415,22 +840,25 @@ export function DashboardPage({
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <div className="bg-white border border-[#DCE7F0] rounded-2xl p-5">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-[#475569]">Total Omzet</span>
+            <span className="text-xs font-medium text-[#475569]">Omzet Bersih (Non-Void)</span>
             <Wallet className="w-4 h-4 text-[#00A2E8]" />
           </div>
           {loading ? (
             <div className="h-8 w-36 bg-[#E4EDF5] rounded mt-3 animate-pulse" />
           ) : (
             <p className="mt-2.5 text-2xl font-bold text-[#0F172A] font-mono tabular-nums tracking-tight">
-              {formatRupiah(metrics.omzet)}
+              {formatRupiah(metrics.omzetBersih)}
             </p>
           )}
-          <p className="mt-1.5 text-xs text-[#64748B]">Pendapatan kotor penjualan</p>
+          <p className="mt-1.5 text-xs text-[#64748B]">
+            {metrics.activeCount} transaksi aktif
+            {metrics.voidCount > 0 ? ` · ${metrics.voidCount} void` : ''}
+          </p>
         </div>
 
         <div className="bg-white border border-[#DCE7F0] rounded-2xl p-5">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-[#475569]">Total Modal / HPP</span>
+            <span className="text-xs font-medium text-[#475569]">Total Modal (HPP)</span>
             <Layers className="w-4 h-4 text-[#64748B]" />
           </div>
           {loading ? (
@@ -440,7 +868,26 @@ export function DashboardPage({
               {formatRupiah(metrics.hpp)}
             </p>
           )}
-          <p className="mt-1.5 text-xs text-[#64748B]">Harga pokok produksi terjual</p>
+          <p className="mt-1.5 text-xs text-[#64748B]">
+            Laba kotor: {formatRupiah(metrics.omzetBersih - metrics.hpp)}
+          </p>
+        </div>
+
+        <div className="bg-white border border-[#DCE7F0] rounded-2xl p-5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-[#475569]">Pengeluaran Kas &amp; Waste</span>
+            <ReceiptText className="w-4 h-4 text-amber-600" />
+          </div>
+          {loading ? (
+            <div className="h-8 w-36 bg-[#E4EDF5] rounded mt-3 animate-pulse" />
+          ) : (
+            <p className="mt-2.5 text-2xl font-bold text-[#0F172A] font-mono tabular-nums tracking-tight">
+              {formatRupiah(metrics.totalPengeluaran + metrics.totalWaste)}
+            </p>
+          )}
+          <p className="mt-1.5 text-xs text-[#64748B]">
+            Kas: {formatRupiah(metrics.totalPengeluaran)} · Waste: {formatRupiah(metrics.totalWaste)}
+          </p>
         </div>
 
         <div className="bg-white border border-[#DCE7F0] rounded-2xl p-5">
@@ -453,259 +900,520 @@ export function DashboardPage({
           ) : (
             <p
               className={`mt-2.5 text-2xl font-bold font-mono tabular-nums tracking-tight ${
-                metrics.laba >= 0 ? 'text-[#0077AD]' : 'text-red-600'
+                metrics.labaBersih >= 0 ? 'text-[#0077AD]' : 'text-red-600'
               }`}
             >
-              {formatRupiah(metrics.laba)}
+              {formatRupiah(metrics.labaBersih)}
             </p>
           )}
           <p className="mt-1.5 text-xs text-[#64748B]">
-            {metrics.omzet > 0
-              ? `Margin ${((metrics.laba / metrics.omzet) * 100).toFixed(1)}% dari omzet`
-              : 'Selisih omzet dikurangi HPP'}
-          </p>
-        </div>
-
-        <div className="bg-white border border-[#DCE7F0] rounded-2xl p-5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-[#475569]">Jumlah Transaksi</span>
-            <ShoppingBag className="w-4 h-4 text-[#00A2E8]" />
-          </div>
-          {loading ? (
-            <div className="h-8 w-20 bg-[#E4EDF5] rounded mt-3 animate-pulse" />
-          ) : (
-            <p className="mt-2.5 text-2xl font-bold text-[#0F172A] font-mono tabular-nums tracking-tight">
-              {metrics.count.toLocaleString('id-ID')}
-            </p>
-          )}
-          <p className="mt-1.5 text-xs text-[#64748B]">
-            {metrics.count > 0
-              ? `Rata-rata ${formatRupiah(Math.round(metrics.omzet / metrics.count))} / struk`
-              : 'Total struk tercatat'}
+            {metrics.omzetBersih > 0
+              ? `Margin bersih ${((metrics.labaBersih / metrics.omzetBersih) * 100).toFixed(1)}%`
+              : 'Omzet - HPP - Kas - Waste'}
           </p>
         </div>
       </div>
 
-      {/* Multi-Device Active Shifts & Hold Orders Strip */}
-      {(shiftKasir.length > 0 || holdOrders.length > 0) && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="bg-white border border-[#DCE7F0] rounded-2xl p-5 flex items-center justify-between gap-4">
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 text-xs font-medium text-[#475569]">
+      {/* Multi-Device Active Shifts & Detailed Hold Orders Monitoring */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <div className="bg-white border border-[#DCE7F0] rounded-2xl p-5 flex flex-col justify-between">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2 text-xs font-semibold text-[#475569]">
                 <UserCheck className="w-4 h-4 text-[#00A2E8]" />
                 <span>Shift Kasir Aktif</span>
               </div>
-              <p className="mt-1.5 text-xl font-bold text-[#0F172A] font-mono tabular-nums">
-                {activeShifts.length} perangkat
-              </p>
-              <p className="mt-1 text-xs text-[#64748B] truncate">
-                {activeShifts.length > 0
-                  ? activeShifts.map((s) => s.nama_kasir || 'Kasir').join(', ')
-                  : `${shiftKasir.length} riwayat shift tersinkron`}
+              <p className="mt-2 text-xl font-bold text-[#0F172A] font-mono tabular-nums">
+                {activeShifts.length} perangkat aktif
               </p>
             </div>
             {activeShifts[0]?.modal_awal !== undefined && activeShifts[0]?.modal_awal !== null && (
               <div className="text-right shrink-0">
-                <span className="text-[11px] text-[#64748B] block">Modal Awal Shift</span>
+                <span className="text-[11px] text-[#64748B] block">Modal Awal</span>
                 <span className="text-sm font-mono font-semibold text-[#0077AD]">
                   {formatRupiah(activeShifts[0].modal_awal)}
                 </span>
               </div>
             )}
           </div>
+          <p className="mt-3 text-xs text-[#64748B]">
+            {activeShifts.length > 0
+              ? `Kasir bertugas: ${activeShifts.map((s) => s.nama_kasir || 'Kasir').join(', ')}`
+              : `${shiftKasir.length} riwayat shift tersinkron`}
+          </p>
+        </div>
 
-          <div className="bg-white border border-[#DCE7F0] rounded-2xl p-5 flex items-center justify-between gap-4">
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 text-xs font-medium text-[#475569]">
-                <Clock className="w-4 h-4 text-amber-600" />
-                <span>Pesanan Tertahan (Hold Orders)</span>
-              </div>
-              <p className="mt-1.5 text-xl font-bold text-[#0F172A] font-mono tabular-nums">
-                {activeHoldOrders.length} pesanan
-              </p>
-              <p className="mt-1 text-xs text-[#64748B] truncate">
-                {activeHoldOrders.length > 0
-                  ? activeHoldOrders
-                      .slice(0, 3)
-                      .map((h) => h.nama_pelanggan || h.meja || 'Meja')
-                      .join(', ')
-                  : 'Tidak ada tagihan tertunda di kasir'}
-              </p>
+        {/* Hold Orders Open Bill Widget */}
+        <div className="lg:col-span-2 bg-white border border-[#DCE7F0] rounded-2xl p-5">
+          <div className="flex items-center justify-between gap-3 mb-3">
+            <div className="flex items-center gap-2">
+              <Clock className="w-4 h-4 text-amber-600" />
+              <h2 className="text-sm font-semibold text-[#0F172A]">
+                Pesanan Aktif / Open Bill ({activeHoldOrders.length})
+              </h2>
             </div>
             {activeHoldOrders.length > 0 && (
-              <div className="text-right shrink-0">
-                <span className="text-[11px] text-[#64748B] block">Total Tertahan</span>
-                <span className="text-sm font-mono font-semibold text-[#0F172A]">
-                  {formatRupiah(
-                    activeHoldOrders.reduce((acc, h) => acc + Number(h.total ?? 0), 0)
-                  )}
-                </span>
-              </div>
+              <span className="text-xs font-mono font-semibold text-[#0077AD]">
+                Total:{' '}
+                {formatRupiah(
+                  activeHoldOrders.reduce(
+                    (acc, h) => acc + Number(h.total_estimasi ?? h.total ?? 0),
+                    0
+                  )
+                )}
+              </span>
             )}
           </div>
+
+          {activeHoldOrders.length === 0 ? (
+            <p className="text-xs text-[#64748B] py-2">
+              Tidak ada pesanan menggantung (hold orders) di perangkat kasir saat ini.
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-h-60 overflow-y-auto pr-1">
+              {activeHoldOrders.map((hold) => {
+                const { items: holdItems } = parseTransaksiItems(hold.items_json);
+                const estTotal = Number(hold.total_estimasi ?? hold.total ?? 0);
+                const meja = hold.nomor_meja || hold.meja;
+                const duration = formatElapsedDuration(
+                  hold.waktu_simpan ?? hold.updated_at ?? hold.created_at
+                );
+                return (
+                  <div
+                    key={hold.id}
+                    className="p-3.5 rounded-xl bg-[#F4F8FB] border border-[#DCE7F0] flex flex-col justify-between gap-2"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="text-sm font-semibold text-[#0F172A] block truncate">
+                          {hold.nama_pelanggan || 'Pelanggan'}
+                          {meja ? ` · Meja ${meja}` : ''}
+                        </span>
+                        <span className="text-[11px] text-amber-700 font-medium">
+                          Menunggu {duration}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setDeleteHoldTarget(hold)}
+                        title="Batalkan / hapus pesanan menggantung"
+                        aria-label={`Hapus pesanan ${hold.nama_pelanggan || meja || hold.id}`}
+                        className="p-1 text-[#64748B] hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    {holdItems.length > 0 && (
+                      <p className="text-xs text-[#475569] line-clamp-2">
+                        {holdItems.map((hi) => `${hi.qty}x ${hi.nama}`).join(', ')}
+                      </p>
+                    )}
+
+                    <div className="flex items-center justify-between pt-1.5 border-t border-[#E6EEF5] text-xs">
+                      <span className="text-[#64748B]">{holdItems.length} item</span>
+                      <span className="font-mono font-bold text-[#0F172A]">
+                        {formatRupiah(estTotal)}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
-      )}
+      </div>
 
       {/* Daily Sales Chart */}
       <section className="bg-white border border-[#DCE7F0] rounded-2xl p-5 sm:p-6">
         <div className="mb-4">
           <h2 className="text-base font-semibold text-[#0F172A]">Grafik Penjualan Harian</h2>
           <p className="text-xs text-[#475569] mt-0.5">
-            Perbandingan total omzet dan laba bersih per tanggal
+            Perbandingan total omzet dan laba kotor transaksi aktif per tanggal
           </p>
         </div>
         <SalesChart data={dailySeries} loading={loading} />
       </section>
 
-      {/* Transaction History Table */}
+      {/* Tabbed Operational Tables: Transaksi | Pengeluaran Kas | Shift Kasir */}
       <section className="bg-white border border-[#DCE7F0] rounded-2xl overflow-hidden">
-        <div className="p-5 sm:p-6 border-b border-[#E6EEF5] flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div>
-            <h2 className="text-base font-semibold text-[#0F172A]">Riwayat Transaksi</h2>
-            <p className="text-xs text-[#475569] mt-0.5">
-              Menampilkan {tableRows.length} dari {rangeFiltered.length} transaksi pada rentang terpilih
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5">
-            <div className="relative flex-1 sm:flex-initial min-w-[210px]">
-              <Search className="w-4 h-4 text-[#64748B] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Cari no. struk atau kasir..."
-                className="w-full pl-9 pr-3 py-2 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-              />
-            </div>
-
-            <select
-              value={paymentFilter}
-              onChange={(e) => setPaymentFilter(e.target.value)}
-              aria-label="Filter metode bayar"
-              className="px-3 py-2 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-            >
-              <option value="ALL">Semua Metode</option>
-              {paymentMethods.map((method) => (
-                <option key={method} value={method}>
-                  {method}
-                </option>
-              ))}
-            </select>
-
+        <div className="px-5 pt-4 border-b border-[#E6EEF5] flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-1 overflow-x-auto">
             <button
               type="button"
-              onClick={handleExportCsv}
-              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-[#0077AD] bg-[#F4F8FB] hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap shrink-0"
+              onClick={() => setSubTab('transaksi')}
+              className={`px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap ${
+                subTab === 'transaksi'
+                  ? 'border-[#00A2E8] text-[#0077AD]'
+                  : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
+              }`}
             >
-              <Download className="w-4 h-4" />
-              Ekspor CSV
+              Riwayat Transaksi ({rangeFiltered.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('pengeluaran')}
+              className={`px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap ${
+                subTab === 'pengeluaran'
+                  ? 'border-[#00A2E8] text-[#0077AD]'
+                  : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
+              }`}
+            >
+              Pengeluaran Kas ({rangePengeluaran.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('shift')}
+              className={`px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap ${
+                subTab === 'shift'
+                  ? 'border-[#00A2E8] text-[#0077AD]'
+                  : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
+              }`}
+            >
+              Shift Kasir ({rangeShifts.length})
             </button>
           </div>
         </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse">
-            <thead>
-              <tr className="border-b border-[#E6EEF5] bg-[#F4F8FB]/70 text-xs font-semibold text-[#475569]">
-                <th className="py-3 px-5 whitespace-nowrap">Nomor Struk</th>
-                <th className="py-3 px-4 whitespace-nowrap">Waktu</th>
-                <th className="py-3 px-4 whitespace-nowrap">Kasir</th>
-                <th className="py-3 px-4 whitespace-nowrap">Metode Bayar</th>
-                <th className="py-3 px-4 text-right whitespace-nowrap">Total Bayar</th>
-                <th className="py-3 px-4 text-right whitespace-nowrap">Laba</th>
-                <th className="py-3 px-5 text-right whitespace-nowrap">Aksi</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#EAF1F7] text-sm">
-              {loading ? (
-                Array.from({ length: 4 }).map((_, i) => (
-                  <tr key={i} className="animate-pulse">
-                    <td className="py-3.5 px-5">
-                      <div className="h-4 w-28 bg-[#E4EDF5] rounded" />
-                    </td>
-                    <td className="py-3.5 px-4">
-                      <div className="h-4 w-32 bg-[#E4EDF5] rounded" />
-                    </td>
-                    <td className="py-3.5 px-4">
-                      <div className="h-4 w-20 bg-[#E4EDF5] rounded" />
-                    </td>
-                    <td className="py-3.5 px-4">
-                      <div className="h-4 w-16 bg-[#E4EDF5] rounded" />
-                    </td>
-                    <td className="py-3.5 px-4">
-                      <div className="h-4 w-24 bg-[#E4EDF5] rounded ml-auto" />
-                    </td>
-                    <td className="py-3.5 px-4">
-                      <div className="h-4 w-20 bg-[#E4EDF5] rounded ml-auto" />
-                    </td>
-                    <td className="py-3.5 px-5">
-                      <div className="h-7 w-28 bg-[#E4EDF5] rounded ml-auto" />
-                    </td>
-                  </tr>
-                ))
-              ) : tableRows.length === 0 ? (
-                <tr>
-                  <td colSpan={7} className="py-14 px-6 text-center">
-                    <Receipt className="w-9 h-9 text-[#00A2E8]/60 mx-auto mb-2.5" />
-                    <p className="text-sm font-semibold text-[#0F172A]">
-                      Belum ada transaksi ditemukan
-                    </p>
-                    <p className="text-xs text-[#64748B] mt-1 max-w-md mx-auto">
-                      Transaksi dari kasir Android Qilo POS akan muncul secara otomatis di sini saat pembayaran selesai.
-                    </p>
-                  </td>
-                </tr>
-              ) : (
-                tableRows.map((trx) => {
-                  const totalBayar = Number(trx.total_bayar ?? 0);
-                  const totalHpp = Number(trx.total_hpp ?? 0);
-                  const laba = totalBayar - totalHpp;
+        {/* SUB-TAB 1: TRANSAKSI */}
+        {subTab === 'transaksi' && (
+          <>
+            <div className="p-5 sm:p-6 border-b border-[#E6EEF5] flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <p className="text-xs text-[#475569]">
+                Menampilkan {tableRows.length} dari {rangeFiltered.length} transaksi pada rentang terpilih
+              </p>
 
-                  return (
-                    <tr
-                      key={trx.id}
-                      className="hover:bg-[#F4F8FB] transition-colors"
-                    >
-                      <td className="py-3 px-5 font-mono text-xs font-semibold text-[#0077AD] whitespace-nowrap">
-                        {trx.nomor_struk || trx.id}
-                      </td>
-                      <td className="py-3 px-4 text-xs text-[#475569] font-mono tabular-nums whitespace-nowrap">
-                        {formatDateTime(trx.tanggal)}
-                      </td>
-                      <td className="py-3 px-4 text-[#0F172A] whitespace-nowrap">
-                        {trx.nama_kasir || '-'}
-                      </td>
-                      <td className="py-3 px-4 text-[#475569] whitespace-nowrap">
-                        {trx.metode_bayar || '-'}
-                      </td>
-                      <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-[#0F172A] whitespace-nowrap">
-                        {formatRupiah(totalBayar)}
-                      </td>
-                      <td
-                        className={`py-3 px-4 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${
-                          laba >= 0 ? 'text-emerald-700' : 'text-red-600'
-                        }`}
-                      >
-                        {formatRupiah(laba)}
-                      </td>
-                      <td className="py-3 px-5 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => setSelectedReceipt(trx)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#0077AD] bg-[#F4F8FB] hover:bg-[#00A2E8] hover:text-white border border-[#CBD9E6] hover:border-[#00A2E8] rounded-lg transition-colors whitespace-nowrap"
-                        >
-                          <Receipt className="w-3.5 h-3.5" />
-                          Lihat Detail Struk
-                        </button>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div className="relative flex-1 sm:flex-initial min-w-[210px]">
+                  <Search className="w-4 h-4 text-[#64748B] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Cari no. struk, kasir, pelanggan..."
+                    className="w-full pl-9 pr-3 py-2 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                  />
+                </div>
+
+                <select
+                  value={paymentFilter}
+                  onChange={(e) => setPaymentFilter(e.target.value)}
+                  aria-label="Filter metode bayar"
+                  className="px-3 py-2 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                >
+                  <option value="ALL">Semua Metode</option>
+                  {paymentMethods.map((method) => (
+                    <option key={method} value={method}>
+                      {method}
+                    </option>
+                  ))}
+                </select>
+
+                <button
+                  type="button"
+                  onClick={handleExportTransaksiCsv}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-[#0077AD] bg-[#F4F8FB] hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-4 h-4" />
+                  Ekspor CSV
+                </button>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-[#E6EEF5] bg-[#F4F8FB]/70 text-xs font-semibold text-[#475569]">
+                    <th className="py-3 px-5 whitespace-nowrap">Nomor Struk</th>
+                    <th className="py-3 px-4 whitespace-nowrap">Waktu</th>
+                    <th className="py-3 px-4 whitespace-nowrap">Kasir</th>
+                    <th className="py-3 px-4 whitespace-nowrap">Metode Bayar</th>
+                    <th className="py-3 px-4 text-right whitespace-nowrap">Total Bayar</th>
+                    <th className="py-3 px-4 text-right whitespace-nowrap">Laba Kotor</th>
+                    <th className="py-3 px-5 text-right whitespace-nowrap">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#EAF1F7] text-sm">
+                  {loading ? (
+                    Array.from({ length: 4 }).map((_, i) => (
+                      <tr key={i} className="animate-pulse">
+                        <td className="py-3.5 px-5"><div className="h-4 w-28 bg-[#E4EDF5] rounded" /></td>
+                        <td className="py-3.5 px-4"><div className="h-4 w-32 bg-[#E4EDF5] rounded" /></td>
+                        <td className="py-3.5 px-4"><div className="h-4 w-20 bg-[#E4EDF5] rounded" /></td>
+                        <td className="py-3.5 px-4"><div className="h-4 w-16 bg-[#E4EDF5] rounded" /></td>
+                        <td className="py-3.5 px-4"><div className="h-4 w-24 bg-[#E4EDF5] rounded ml-auto" /></td>
+                        <td className="py-3.5 px-4"><div className="h-4 w-20 bg-[#E4EDF5] rounded ml-auto" /></td>
+                        <td className="py-3.5 px-5"><div className="h-7 w-28 bg-[#E4EDF5] rounded ml-auto" /></td>
+                      </tr>
+                    ))
+                  ) : tableRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-14 px-6 text-center">
+                        <Receipt className="w-9 h-9 text-[#00A2E8]/60 mx-auto mb-2.5" />
+                        <p className="text-sm font-semibold text-[#0F172A]">
+                          Belum ada transaksi ditemukan
+                        </p>
+                        <p className="text-xs text-[#64748B] mt-1 max-w-md mx-auto">
+                          Transaksi dari kasir Android Qilo POS akan muncul secara otomatis di sini saat pembayaran selesai.
+                        </p>
                       </td>
                     </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+                  ) : (
+                    tableRows.map((trx) => {
+                      const totalBayar = Number(trx.total_bayar ?? 0);
+                      const totalHpp = Number(trx.total_hpp ?? 0);
+                      const laba = trx.is_void ? 0 : totalBayar - totalHpp;
+
+                      return (
+                        <tr
+                          key={trx.id}
+                          className={`transition-colors ${
+                            trx.is_void ? 'bg-red-50/40 hover:bg-red-50/70' : 'hover:bg-[#F4F8FB]'
+                          }`}
+                        >
+                          <td className="py-3 px-5 font-mono text-xs font-semibold whitespace-nowrap">
+                            <div className="flex items-center gap-2">
+                              <span className={trx.is_void ? 'line-through text-red-700' : 'text-[#0077AD]'}>
+                                {trx.nomor_struk || trx.id}
+                              </span>
+                              {trx.is_void && (
+                                <span className="px-1.5 py-0.5 text-[10px] font-bold bg-red-100 text-red-700 border border-red-200 rounded">
+                                  VOID
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 text-xs text-[#475569] font-mono tabular-nums whitespace-nowrap">
+                            {formatDateTime(trx.tanggal)}
+                          </td>
+                          <td className="py-3 px-4 text-[#0F172A] whitespace-nowrap">
+                            {trx.nama_kasir || '-'}
+                          </td>
+                          <td className="py-3 px-4 text-[#475569] whitespace-nowrap">
+                            {trx.metode_bayar || '-'}
+                          </td>
+                          <td
+                            className={`py-3 px-4 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${
+                              trx.is_void ? 'line-through text-[#94A3B8]' : 'text-[#0F172A]'
+                            }`}
+                          >
+                            {formatRupiah(totalBayar)}
+                          </td>
+                          <td
+                            className={`py-3 px-4 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${
+                              trx.is_void
+                                ? 'text-red-600'
+                                : laba >= 0
+                                  ? 'text-emerald-700'
+                                  : 'text-red-600'
+                            }`}
+                          >
+                            {trx.is_void ? 'Dibatalkan' : formatRupiah(laba)}
+                          </td>
+                          <td className="py-3 px-5 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setVoidMode(false);
+                                setVoidReason('');
+                                setSelectedReceipt(trx);
+                              }}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#0077AD] bg-[#F4F8FB] hover:bg-[#00A2E8] hover:text-white border border-[#CBD9E6] hover:border-[#00A2E8] rounded-lg transition-colors whitespace-nowrap"
+                            >
+                              <Receipt className="w-3.5 h-3.5" />
+                              Lihat Detail Struk
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+
+        {/* SUB-TAB 2: PENGELUARAN KAS */}
+        {subTab === 'pengeluaran' && (
+          <>
+            <div className="p-5 sm:p-6 border-b border-[#E6EEF5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <p className="text-xs text-[#475569]">
+                  Total pengeluaran periode terpilih:{' '}
+                  <span className="font-mono font-bold text-[#0F172A]">
+                    {formatRupiah(metrics.totalPengeluaran)}
+                  </span>
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleExportPengeluaranCsv}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-medium text-[#0077AD] bg-[#F4F8FB] hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap"
+                >
+                  <Download className="w-4 h-4" />
+                  Ekspor CSV
+                </button>
+                {userId && (
+                  <button
+                    type="button"
+                    onClick={() => setExpenseOpen(true)}
+                    className="inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-xl transition-colors whitespace-nowrap"
+                  >
+                    <PlusCircle className="w-4 h-4" />
+                    Tambah Pengeluaran
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-[#E6EEF5] bg-[#F4F8FB]/70 text-xs font-semibold text-[#475569]">
+                    <th className="py-3 px-5 whitespace-nowrap">Waktu</th>
+                    <th className="py-3 px-4 whitespace-nowrap">Kategori</th>
+                    <th className="py-3 px-4 whitespace-nowrap">Keterangan</th>
+                    <th className="py-3 px-4 whitespace-nowrap">Oleh</th>
+                    <th className="py-3 px-4 text-right whitespace-nowrap">Jumlah</th>
+                    <th className="py-3 px-5 text-right whitespace-nowrap">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#EAF1F7] text-sm">
+                  {rangePengeluaran.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-12 px-6 text-center text-xs text-[#64748B]">
+                        Belum ada pengeluaran kas tercatat pada rentang waktu ini.
+                      </td>
+                    </tr>
+                  ) : (
+                    rangePengeluaran.map((exp) => (
+                      <tr key={exp.id} className="hover:bg-[#F4F8FB] transition-colors">
+                        <td className="py-3 px-5 text-xs font-mono text-[#475569] whitespace-nowrap">
+                          {formatDateTime(getExpenseTime(exp))}
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <span className="px-2 py-0.5 text-xs font-semibold bg-[#F4F8FB] border border-[#DCE7F0] text-[#0077AD] rounded-md">
+                            {getExpenseCategory(exp)}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 text-[#0F172A] font-medium">
+                          {exp.keterangan}
+                        </td>
+                        <td className="py-3 px-4 text-xs text-[#475569] whitespace-nowrap">
+                          {getExpenseActor(exp)}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-red-700 whitespace-nowrap">
+                          {formatRupiah(getExpenseAmount(exp))}
+                        </td>
+                        <td className="py-3 px-5 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => setDeleteExpenseTarget(exp)}
+                            aria-label={`Hapus pengeluaran ${exp.keterangan}`}
+                            className="p-1.5 text-[#64748B] hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+
+        {/* SUB-TAB 3: SHIFT KASIR */}
+        {subTab === 'shift' && (
+          <>
+            <div className="p-5 sm:p-6 border-b border-[#E6EEF5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <p className="text-xs text-[#475569]">
+                Menampilkan {rangeShifts.length} riwayat shift kasir pada rentang terpilih
+              </p>
+              <button
+                type="button"
+                onClick={handleExportShiftCsv}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-medium text-[#0077AD] bg-[#F4F8FB] hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap self-start sm:self-auto"
+              >
+                <Download className="w-4 h-4" />
+                Ekspor CSV Shift
+              </button>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-[#E6EEF5] bg-[#F4F8FB]/70 text-xs font-semibold text-[#475569]">
+                    <th className="py-3 px-5 whitespace-nowrap">Kasir</th>
+                    <th className="py-3 px-4 whitespace-nowrap">Status</th>
+                    <th className="py-3 px-4 whitespace-nowrap">Waktu Buka</th>
+                    <th className="py-3 px-4 whitespace-nowrap">Waktu Tutup</th>
+                    <th className="py-3 px-4 text-right whitespace-nowrap">Modal Awal</th>
+                    <th className="py-3 px-5 text-right whitespace-nowrap">Selisih Kas</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#EAF1F7] text-sm">
+                  {rangeShifts.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-12 px-6 text-center text-xs text-[#64748B]">
+                        Belum ada data shift kasir pada rentang waktu ini.
+                      </td>
+                    </tr>
+                  ) : (
+                    rangeShifts.map((s) => {
+                      const isClosed =
+                        (s.status || '').toLowerCase() === 'closed' ||
+                        (s.status || '').toLowerCase() === 'tutup' ||
+                        Boolean(s.waktu_tutup);
+                      const selisih = Number(s.selisih_kas ?? 0);
+                      return (
+                        <tr key={s.id} className="hover:bg-[#F4F8FB] transition-colors">
+                          <td className="py-3 px-5 font-semibold text-[#0F172A] whitespace-nowrap">
+                            {s.nama_kasir || 'Kasir'}
+                          </td>
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            <span
+                              className={`px-2 py-0.5 text-xs font-semibold rounded-md border ${
+                                isClosed
+                                  ? 'bg-[#F4F8FB] text-[#475569] border-[#DCE7F0]'
+                                  : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              }`}
+                            >
+                              {isClosed ? 'TUTUP' : 'AKTIF'}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-xs font-mono text-[#475569] whitespace-nowrap">
+                            {formatDateTime(s.waktu_buka)}
+                          </td>
+                          <td className="py-3 px-4 text-xs font-mono text-[#475569] whitespace-nowrap">
+                            {s.waktu_tutup ? formatDateTime(s.waktu_tutup) : '-'}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums text-[#0F172A] whitespace-nowrap">
+                            {formatRupiah(s.modal_awal)}
+                          </td>
+                          <td
+                            className={`py-3 px-5 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${
+                              selisih < 0
+                                ? 'text-red-600'
+                                : selisih > 0
+                                  ? 'text-emerald-700'
+                                  : 'text-[#475569]'
+                            }`}
+                          >
+                            {formatRupiah(selisih)}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
       </section>
 
       {/* Cash Expense Modal */}
@@ -723,7 +1431,8 @@ export function DashboardPage({
                   Catat Pengeluaran Kas
                 </h2>
                 <p className="text-xs text-[#64748B] mt-0.5">
-                  Tersinkron otomatis dengan ID unik (<code className="font-mono">cloud_id</code>)
+                  Otomatis menyertakan <code className="font-mono">cloud_id</code> &amp;{' '}
+                  <code className="font-mono">local_id</code>
                 </p>
               </div>
               <button
@@ -750,8 +1459,8 @@ export function DashboardPage({
                     className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
                   >
                     {EXPENSE_CATEGORIES.map((cat) => (
-                      <option key={cat} value={cat}>
-                        {cat}
+                      <option key={cat.value} value={cat.value}>
+                        {cat.label}
                       </option>
                     ))}
                   </select>
@@ -813,7 +1522,7 @@ export function DashboardPage({
         </div>
       )}
 
-      {/* Receipt Detail Modal */}
+      {/* Receipt Detail & Void Transaction Modal */}
       {selectedReceipt && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px]"
@@ -824,9 +1533,16 @@ export function DashboardPage({
           <div className="w-full max-w-lg bg-white border border-[#DCE7F0] rounded-2xl shadow-xl overflow-hidden flex flex-col max-h-[90vh]">
             <div className="flex items-start justify-between gap-4 px-6 py-5 border-b border-[#E6EEF5]">
               <div>
-                <h3 id="receipt-modal-title" className="text-lg font-bold text-[#0F172A]">
-                  Detail Struk Transaksi
-                </h3>
+                <div className="flex items-center gap-2">
+                  <h3 id="receipt-modal-title" className="text-lg font-bold text-[#0F172A]">
+                    Detail Struk Transaksi
+                  </h3>
+                  {selectedReceipt.is_void && (
+                    <span className="px-2 py-0.5 text-xs font-bold bg-red-100 text-red-700 border border-red-200 rounded-md">
+                      VOID
+                    </span>
+                  )}
+                </div>
                 <p className="text-xs text-[#475569] mt-1 font-mono">
                   {selectedReceipt.nomor_struk || selectedReceipt.id} ·{' '}
                   {formatDateTime(selectedReceipt.tanggal)}
@@ -835,6 +1551,7 @@ export function DashboardPage({
               <button
                 type="button"
                 onClick={() => setSelectedReceipt(null)}
+                disabled={voiding}
                 aria-label="Tutup detail struk"
                 className="p-1.5 rounded-lg text-[#64748B] hover:text-[#0F172A] hover:bg-[#F4F8FB] transition-colors"
               >
@@ -843,8 +1560,15 @@ export function DashboardPage({
             </div>
 
             <div className="p-6 overflow-y-auto space-y-5">
+              {selectedReceipt.is_void && (
+                <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 space-y-1">
+                  <span className="font-bold block">Transaksi Telah Dibatalkan (Void)</span>
+                  <span>Alasan: {selectedReceipt.alasan_void || '-'}</span>
+                </div>
+              )}
+
               {/* Metadata Summary */}
-              <div className="grid grid-cols-2 gap-4 text-sm pb-4 border-b border-[#E6EEF5]">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 text-sm pb-4 border-b border-[#E6EEF5]">
                 <div>
                   <span className="text-xs text-[#64748B] block">Kasir</span>
                   <span className="font-semibold text-[#0F172A]">
@@ -857,6 +1581,14 @@ export function DashboardPage({
                     {selectedReceipt.metode_bayar || '-'}
                   </span>
                 </div>
+                {selectedReceipt.nama_pelanggan && (
+                  <div>
+                    <span className="text-xs text-[#64748B] block">Pelanggan</span>
+                    <span className="font-semibold text-[#0F172A]">
+                      {selectedReceipt.nama_pelanggan}
+                    </span>
+                  </div>
+                )}
               </div>
 
               {/* Parsed Items List */}
@@ -880,6 +1612,11 @@ export function DashboardPage({
                               <span className="text-xs text-[#64748B] font-mono tabular-nums">
                                 {formatRupiah(item.harga)} / pcs
                               </span>
+                              {item.add_ons && item.add_ons.length > 0 && (
+                                <span className="block text-xs text-[#475569] mt-0.5">
+                                  Add-on: {item.add_ons.map((a) => a.nama).join(', ')}
+                                </span>
+                              )}
                               {item.catatan && (
                                 <span className="block text-xs text-[#0077AD] mt-0.5">
                                   Catatan: {item.catatan}
@@ -922,12 +1659,14 @@ export function DashboardPage({
                   </span>
                 </div>
                 <div className="flex items-center justify-between text-emerald-700 font-medium">
-                  <span>Estimasi Laba Bersih</span>
+                  <span>Estimasi Laba Kotor</span>
                   <span className="font-mono tabular-nums">
-                    {formatRupiah(
-                      Number(selectedReceipt.total_bayar ?? 0) -
-                        Number(selectedReceipt.total_hpp ?? 0)
-                    )}
+                    {selectedReceipt.is_void
+                      ? formatRupiah(0)
+                      : formatRupiah(
+                          Number(selectedReceipt.total_bayar ?? 0) -
+                            Number(selectedReceipt.total_hpp ?? 0)
+                        )}
                   </span>
                 </div>
                 <div className="flex items-center justify-between pt-2 border-t border-dashed border-[#CBD9E6] text-base font-bold text-[#0F172A]">
@@ -937,12 +1676,75 @@ export function DashboardPage({
                   </span>
                 </div>
               </div>
+
+              {/* Void Confirmation Form */}
+              {!selectedReceipt.is_void && voidMode && userId && (
+                <form
+                  onSubmit={handleVoidTransaction}
+                  className="p-4 rounded-xl bg-red-50 border border-red-200 space-y-3"
+                >
+                  <div>
+                    <label
+                      htmlFor="void-reason-input"
+                      className="block text-xs font-bold text-red-900 mb-1"
+                    >
+                      Alasan Pembatalan (Void)
+                    </label>
+                    <input
+                      id="void-reason-input"
+                      type="text"
+                      required
+                      value={voidReason}
+                      onChange={(e) => setVoidReason(e.target.value)}
+                      placeholder="Contoh: Salah input metode bayar / pesanan dibatalkan"
+                      className="w-full px-3 py-2 bg-white border border-red-300 rounded-lg text-sm text-[#0F172A] focus:outline-none focus:border-red-500"
+                    />
+                    <p className="text-[11px] text-red-800 mt-1.5">
+                      Stok menu produk jadi dan bahan baku resep/add-on akan dikembalikan otomatis ke inventori dan dicatat ke log stok.
+                    </p>
+                  </div>
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVoidMode(false);
+                        setVoidReason('');
+                      }}
+                      disabled={voiding}
+                      className="px-3 py-1.5 text-xs font-medium text-[#0F172A] bg-white border border-[#CBD9E6] rounded-lg"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={voiding}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded-lg disabled:opacity-60"
+                    >
+                      {voiding && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      Konfirmasi Void &amp; Kembalikan Stok
+                    </button>
+                  </div>
+                </form>
+              )}
             </div>
 
-            <div className="px-6 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5] flex justify-end">
+            <div className="px-6 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5] flex items-center justify-between gap-3">
+              <div>
+                {!selectedReceipt.is_void && !voidMode && userId && (
+                  <button
+                    type="button"
+                    onClick={() => setVoidMode(true)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-red-700 bg-white hover:bg-red-50 border border-red-200 rounded-xl transition-colors"
+                  >
+                    <Ban className="w-3.5 h-3.5" />
+                    Batalkan Transaksi (Void)
+                  </button>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={() => setSelectedReceipt(null)}
+                disabled={voiding}
                 className="px-5 py-2 text-sm font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-xl transition-colors"
               >
                 Tutup
@@ -951,6 +1753,35 @@ export function DashboardPage({
           </div>
         </div>
       )}
+
+      {/* Delete Cash Expense Confirmation */}
+      <ConfirmModal
+        open={Boolean(deleteExpenseTarget)}
+        title="Hapus Pengeluaran Kas?"
+        description={`Pengeluaran "${deleteExpenseTarget?.keterangan ?? ''}" senilai ${formatRupiah(
+          deleteExpenseTarget ? getExpenseAmount(deleteExpenseTarget) : 0
+        )} akan dihapus dari laporan.`}
+        confirmLabel="Ya, Hapus"
+        loading={deletingExpense}
+        onConfirm={handleConfirmDeleteExpense}
+        onCancel={() => setDeleteExpenseTarget(null)}
+      />
+
+      {/* Delete Hold Order Confirmation */}
+      <ConfirmModal
+        open={Boolean(deleteHoldTarget)}
+        title="Batalkan Pesanan Aktif?"
+        description={`Pesanan tertahan atas nama "${
+          deleteHoldTarget?.nama_pelanggan ||
+          deleteHoldTarget?.nomor_meja ||
+          deleteHoldTarget?.meja ||
+          'Pelanggan'
+        }" akan dihapus dari antrian open bill.`}
+        confirmLabel="Ya, Batalkan Pesanan"
+        loading={deletingHold}
+        onConfirm={handleConfirmDeleteHold}
+        onCancel={() => setDeleteHoldTarget(null)}
+      />
     </div>
   );
 }

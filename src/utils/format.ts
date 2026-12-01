@@ -1,11 +1,18 @@
 import type {
+  AddOn,
   BahanBaku,
   HoldOrder,
+  Karyawan,
+  Kategori,
   LogStok,
   MenuItem,
+  PengeluaranKas,
   Profile,
+  ResepAddOn,
+  ResepMenu,
   ShiftKasir,
   Transaksi,
+  WasteLog,
 } from '../lib/supabase';
 
 export function formatRupiah(amount: number | null | undefined): string {
@@ -32,8 +39,21 @@ export function normalizeTimestamp(ts: number | string | null | undefined): numb
   return num < 1_000_000_000_000 ? num * 1000 : num;
 }
 
+export function getSortableTimeMs(value: unknown): number {
+  if (typeof value === 'number') return normalizeTimestamp(value);
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return 0;
+    const numeric = Number(trimmed);
+    if (Number.isFinite(numeric) && numeric > 0) return normalizeTimestamp(numeric);
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
 export function formatDateTime(ts: number | string | null | undefined): string {
-  const ms = normalizeTimestamp(ts);
+  const ms = getSortableTimeMs(ts);
   if (!ms) return '-';
   return new Intl.DateTimeFormat('id-ID', {
     day: '2-digit',
@@ -44,8 +64,25 @@ export function formatDateTime(ts: number | string | null | undefined): string {
   }).format(new Date(ms));
 }
 
+export function formatElapsedDuration(ts: number | string | null | undefined): string {
+  const ms = getSortableTimeMs(ts);
+  if (!ms) return '-';
+  const diffMs = Math.max(0, Date.now() - ms);
+  const totalMinutes = Math.floor(diffMs / 60_000);
+  if (totalMinutes < 1) return 'Baru saja';
+  if (totalMinutes < 60) return `${totalMinutes} mnt`;
+  const totalHours = Math.floor(totalMinutes / 60);
+  const remMinutes = totalMinutes % 60;
+  if (totalHours < 24) {
+    return remMinutes > 0 ? `${totalHours} jam ${remMinutes} mnt` : `${totalHours} jam`;
+  }
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  return remHours > 0 ? `${days} hari ${remHours} jam` : `${days} hari`;
+}
+
 export function formatDateKey(ts: number | string | null | undefined): string {
-  const ms = normalizeTimestamp(ts);
+  const ms = getSortableTimeMs(ts);
   if (!ms) return '';
   const d = new Date(ms);
   const year = d.getFullYear();
@@ -64,13 +101,28 @@ export function formatShortDateLabel(dateKey: string): string {
   }).format(new Date(y, m - 1, d));
 }
 
+export interface ParsedReceiptAddOn {
+  id?: string;
+  local_id?: number;
+  add_on_id?: string;
+  add_on_local_id?: number;
+  nama: string;
+  harga?: number;
+  qty?: number;
+}
+
 export interface ParsedReceiptItem {
+  menu_id?: string;
+  menu_local_id?: number;
   nama: string;
   qty: number;
   harga: number;
   subtotal: number;
   hpp?: number;
+  pakai_resep?: boolean;
+  is_produk_jadi?: boolean;
   catatan?: string;
+  add_ons?: ParsedReceiptAddOn[];
 }
 
 export function parseTransaksiItems(itemsJson: string | null | undefined): {
@@ -100,13 +152,70 @@ export function parseTransaksiItems(itemsJson: string | null | undefined): {
       const hppVal = raw.hpp !== undefined ? Number(raw.hpp) : undefined;
       const catatan = raw.catatan ?? raw.note ?? raw.notes;
 
+      const menuIdRaw = raw.menu_id ?? raw.menuId ?? raw.id;
+      const menuLocalIdRaw = raw.menu_local_id ?? raw.menuLocalId ?? raw.local_id ?? raw.localId;
+      const menuLocalIdNum = Number(menuLocalIdRaw);
+
+      const rawAddOns = Array.isArray(raw.add_ons)
+        ? raw.add_ons
+        : Array.isArray(raw.addons)
+          ? raw.addons
+          : Array.isArray(raw.topping)
+            ? raw.topping
+            : [];
+
+      const addOns: ParsedReceiptAddOn[] = rawAddOns
+        .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
+        .map((a) => {
+          const aoLocalNum = Number(
+            a.add_on_local_id ?? a.addOnLocalId ?? a.local_id ?? a.localId
+          );
+          const aoQty = Number(a.qty ?? a.jumlah ?? 1);
+          const aoHarga = Number(a.harga ?? a.harga_tambahan ?? a.price ?? 0);
+          return {
+            id: typeof a.id === 'string' ? a.id : undefined,
+            add_on_id:
+              typeof a.add_on_id === 'string'
+                ? a.add_on_id
+                : typeof a.addOnId === 'string'
+                  ? a.addOnId
+                  : undefined,
+            local_id: Number.isFinite(aoLocalNum) && aoLocalNum > 0 ? aoLocalNum : undefined,
+            add_on_local_id:
+              Number.isFinite(aoLocalNum) && aoLocalNum > 0 ? aoLocalNum : undefined,
+            nama: String(a.nama ?? a.name ?? 'Add-on'),
+            harga: Number.isFinite(aoHarga) ? aoHarga : undefined,
+            qty: Number.isFinite(aoQty) && aoQty > 0 ? aoQty : 1,
+          };
+        });
+
+      const pakaiResepVal =
+        typeof raw.pakai_resep === 'boolean'
+          ? raw.pakai_resep
+          : typeof raw.pakaiResep === 'boolean'
+            ? raw.pakaiResep
+            : undefined;
+
+      const isProdukJadiVal =
+        typeof raw.is_produk_jadi === 'boolean'
+          ? raw.is_produk_jadi
+          : typeof raw.isProdukJadi === 'boolean'
+            ? raw.isProdukJadi
+            : undefined;
+
       return {
+        menu_id: typeof menuIdRaw === 'string' ? menuIdRaw : undefined,
+        menu_local_id:
+          Number.isFinite(menuLocalIdNum) && menuLocalIdNum > 0 ? menuLocalIdNum : undefined,
         nama,
         qty,
         harga: harga > 0 ? harga : qty > 0 ? Math.round(subtotal / qty) : 0,
         subtotal,
         hpp: Number.isFinite(hppVal) ? hppVal : undefined,
+        pakai_resep: pakaiResepVal,
+        is_produk_jadi: isProdukJadiVal,
         catatan: typeof catatan === 'string' && catatan.trim() ? catatan.trim() : undefined,
+        add_ons: addOns.length > 0 ? addOns : undefined,
       };
     });
     return { items, parseError: false };
@@ -154,8 +263,15 @@ export function downloadJsonBackup(payload: {
   user_email: string;
   profile: Profile | null;
   menus: MenuItem[];
+  kategori?: Kategori[];
+  karyawan?: Karyawan[];
   bahan_baku: BahanBaku[];
+  resep_menu?: ResepMenu[];
+  add_ons?: AddOn[];
+  resep_add_on?: ResepAddOn[];
   transaksi: Transaksi[];
+  pengeluaran_kas?: PengeluaranKas[];
+  waste_log?: WasteLog[];
   shift_kasir?: ShiftKasir[];
   log_stok?: LogStok[];
   hold_orders?: HoldOrder[];

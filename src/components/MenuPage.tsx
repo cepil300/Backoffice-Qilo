@@ -1,11 +1,31 @@
 import { useMemo, useState, type FormEvent } from 'react';
-import { AlertTriangle, ArrowUpCircle, Coffee, Edit3, Loader2, Plus, Search, Trash2, X } from 'lucide-react';
 import {
+  AlertTriangle,
+  ArrowUpCircle,
+  Coffee,
+  Edit3,
+  FolderKanban,
+  Layers,
+  Loader2,
+  Plus,
+  Search,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  adaptiveMutate,
   catatPengeluaranKas,
   generateCloudId,
+  generateLocalId,
   sesuaikanStokMenu,
   supabase,
+  type AddOn,
+  type BahanBaku,
+  type Kategori,
   type MenuItem,
+  type ResepAddOn,
+  type ResepMenu,
 } from '../lib/supabase';
 import { formatNumber, formatRupiah } from '../utils/format';
 import { ConfirmModal } from './ConfirmModal';
@@ -13,6 +33,11 @@ import { ConfirmModal } from './ConfirmModal';
 interface MenuPageProps {
   userId: string;
   menus: MenuItem[];
+  kategoriList?: Kategori[];
+  bahanBaku?: BahanBaku[];
+  resepMenu?: ResepMenu[];
+  addOns?: AddOn[];
+  resepAddOn?: ResepAddOn[];
   loading: boolean;
   onRefresh: () => Promise<void>;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
@@ -29,6 +54,7 @@ const DEFAULT_CATEGORIES = [
 interface MenuFormState {
   id: string | null;
   cloud_id: string | null;
+  local_id: number | null;
   nama: string;
   kategori: string;
   harga_jual: string;
@@ -40,6 +66,7 @@ interface MenuFormState {
 const EMPTY_FORM: MenuFormState = {
   id: null,
   cloud_id: null,
+  local_id: null,
   nama: '',
   kategori: 'Kopi & Espresso',
   harga_jual: '',
@@ -48,12 +75,48 @@ const EMPTY_FORM: MenuFormState = {
   stok_langsung: '0',
 };
 
-export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPageProps) {
+interface RecipeDraftRow {
+  bahanId: string;
+  jumlah: string;
+}
+
+export function MenuPage({
+  userId,
+  menus,
+  kategoriList = [],
+  bahanBaku = [],
+  resepMenu = [],
+  addOns = [],
+  resepAddOn = [],
+  loading,
+  onRefresh,
+  onNotify,
+}: MenuPageProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('ALL');
   const [modalOpen, setModalOpen] = useState(false);
   const [form, setForm] = useState<MenuFormState>(EMPTY_FORM);
+  const [recipeRows, setRecipeRows] = useState<RecipeDraftRow[]>([]);
   const [saving, setSaving] = useState(false);
+
+  // Category CRUD Modal
+  const [categoryModalOpen, setCategoryModalOpen] = useState(false);
+  const [editingKategori, setEditingKategori] = useState<Kategori | null>(null);
+  const [kategoriNama, setKategoriNama] = useState('');
+  const [kategoriUrutan, setKategoriUrutan] = useState('1');
+  const [savingKategori, setSavingKategori] = useState(false);
+  const [deleteKategoriTarget, setDeleteKategoriTarget] = useState<Kategori | null>(null);
+  const [deletingKategori, setDeletingKategori] = useState(false);
+
+  // Add-on CRUD Modal
+  const [addonModalOpen, setAddonModalOpen] = useState(false);
+  const [editingAddon, setEditingAddon] = useState<AddOn | null>(null);
+  const [addonNama, setAddonNama] = useState('');
+  const [addonHarga, setAddonHarga] = useState('');
+  const [addonRecipes, setAddonRecipes] = useState<RecipeDraftRow[]>([]);
+  const [savingAddon, setSavingAddon] = useState(false);
+  const [deleteAddonTarget, setDeleteAddonTarget] = useState<AddOn | null>(null);
+  const [deletingAddon, setDeletingAddon] = useState(false);
 
   // Restock Produk Jadi modal
   const [restockTarget, setRestockTarget] = useState<MenuItem | null>(null);
@@ -66,15 +129,28 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
   const [deleting, setDeleting] = useState(false);
 
   const categories = useMemo(() => {
-    const set = new Set<string>();
-    menus.forEach((m) => {
-      if (m.kategori?.trim()) set.add(m.kategori.trim());
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    kategoriList.forEach((k) => {
+      const name = (k.nama || '').trim();
+      if (name && !seen.has(name)) {
+        seen.add(name);
+        ordered.push(name);
+      }
     });
-    return Array.from(set).sort();
-  }, [menus]);
+    const extra: string[] = [];
+    menus.forEach((m) => {
+      const name = (m.kategori || '').trim();
+      if (name && !seen.has(name)) {
+        seen.add(name);
+        extra.push(name);
+      }
+    });
+    return [...ordered, ...extra.sort()];
+  }, [kategoriList, menus]);
 
   const suggestedCategories = useMemo(() => {
-    const set = new Set<string>([...DEFAULT_CATEGORIES, ...categories]);
+    const set = new Set<string>([...categories, ...DEFAULT_CATEGORIES]);
     return Array.from(set);
   }, [categories]);
 
@@ -98,7 +174,11 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
   );
 
   const openAddModal = () => {
-    setForm(EMPTY_FORM);
+    setForm({
+      ...EMPTY_FORM,
+      kategori: categories[0] || DEFAULT_CATEGORIES[0],
+    });
+    setRecipeRows([]);
     setModalOpen(true);
   };
 
@@ -106,6 +186,7 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
     setForm({
       id: menu.id,
       cloud_id: menu.cloud_id ?? null,
+      local_id: menu.local_id ?? null,
       nama: menu.nama || '',
       kategori: menu.kategori || '',
       harga_jual: String(menu.harga_jual ?? 0),
@@ -113,6 +194,29 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
       is_produk_jadi: Boolean(menu.is_produk_jadi),
       stok_langsung: String(menu.stok_langsung ?? 0),
     });
+
+    const existingRecipes = resepMenu.filter(
+      (r) =>
+        r.menu_id === menu.id ||
+        (menu.local_id && r.menu_local_id === menu.local_id)
+    );
+    setRecipeRows(
+      existingRecipes
+        .map((r) => {
+          const b = bahanBaku.find(
+            (item) =>
+              item.id === r.bahan_id ||
+              item.id === r.bahan_baku_id ||
+              (r.bahan_local_id && item.local_id === r.bahan_local_id)
+          );
+          if (!b) return null;
+          return {
+            bahanId: b.id,
+            jumlah: String(r.jumlah ?? r.jumlah_pakai ?? r.takaran ?? 0),
+          };
+        })
+        .filter((r): r is RecipeDraftRow => Boolean(r))
+    );
     setModalOpen(true);
   };
 
@@ -147,7 +251,12 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
     try {
       const existingMenu = form.id ? menus.find((m) => m.id === form.id) : undefined;
       const cloudId = form.cloud_id || existingMenu?.cloud_id || generateCloudId();
+      const localId = form.local_id || existingMenu?.local_id || generateLocalId();
       const targetId = form.id ?? cloudId;
+      const matchedKategori = kategoriList.find(
+        (k) => k.nama.trim().toLowerCase() === kategori.toLowerCase()
+      );
+      const nowIso = new Date().toISOString();
 
       if (
         form.id &&
@@ -157,20 +266,24 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
         stokLangsung !== Number(existingMenu.stok_langsung ?? 0)
       ) {
         const delta = stokLangsung - Number(existingMenu.stok_langsung ?? 0);
-        const { error: updateErr } = await supabase
-          .from('menus')
-          .update({
+        await adaptiveMutate(
+          'update',
+          'menus',
+          {
             cloud_id: cloudId,
+            local_id: localId,
             nama,
             kategori,
+            kategori_id: matchedKategori?.id ?? null,
+            kategori_local_id: matchedKategori?.local_id ?? null,
             harga_jual: hargaJual,
             hpp,
+            pakai_resep: !form.is_produk_jadi,
             is_produk_jadi: form.is_produk_jadi,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', form.id)
-          .eq('user_id', userId);
-        if (updateErr) throw updateErr;
+            updated_at: nowIso,
+          },
+          { eq: { id: form.id, user_id: userId } }
+        );
 
         await sesuaikanStokMenu({
           userId,
@@ -180,21 +293,58 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
           keterangan: `Penyesuaian stok menu "${nama}" dari Web Backoffice`,
         });
       } else {
-        const payload = {
-          id: targetId,
-          cloud_id: cloudId,
-          user_id: userId,
-          nama,
-          kategori,
-          harga_jual: hargaJual,
-          hpp,
-          is_produk_jadi: form.is_produk_jadi,
-          stok_langsung: stokLangsung,
-          updated_at: new Date().toISOString(),
-        };
+        await adaptiveMutate(
+          'upsert',
+          'menus',
+          {
+            id: targetId,
+            cloud_id: cloudId,
+            local_id: localId,
+            user_id: userId,
+            nama,
+            kategori,
+            kategori_id: matchedKategori?.id ?? null,
+            kategori_local_id: matchedKategori?.local_id ?? null,
+            harga_jual: hargaJual,
+            hpp,
+            pakai_resep: !form.is_produk_jadi,
+            is_produk_jadi: form.is_produk_jadi,
+            stok_langsung: stokLangsung,
+            updated_at: nowIso,
+          },
+          { onConflict: 'id' }
+        );
+      }
 
-        const { error } = await supabase.from('menus').upsert(payload, { onConflict: 'id' });
-        if (error) throw error;
+      // Sync resep_menu when menu is Racikan Resep
+      if (!form.is_produk_jadi) {
+        const oldRecipes = resepMenu.filter(
+          (r) => r.menu_id === targetId || (localId && r.menu_local_id === localId)
+        );
+        for (const oldR of oldRecipes) {
+          await supabase.from('resep_menu').delete().eq('id', oldR.id).eq('user_id', userId);
+        }
+
+        for (const row of recipeRows) {
+          const qty = Number(row.jumlah);
+          if (!row.bahanId || !Number.isFinite(qty) || qty <= 0) continue;
+          const bahan = bahanBaku.find((b) => b.id === row.bahanId);
+          if (!bahan) continue;
+
+          await adaptiveMutate('insert', 'resep_menu', {
+            id: generateCloudId(),
+            cloud_id: generateCloudId(),
+            local_id: generateLocalId(),
+            user_id: userId,
+            menu_id: targetId,
+            menu_local_id: localId,
+            bahan_id: bahan.id,
+            bahan_baku_id: bahan.id,
+            bahan_local_id: bahan.local_id ?? null,
+            jumlah_pakai: qty,
+            updated_at: nowIso,
+          });
+        }
       }
 
       await onRefresh();
@@ -208,6 +358,238 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
       onNotify('error', msg);
     } finally {
       setSaving(false);
+    }
+  };
+
+  // Category CRUD Handlers
+  const openCategoryModal = () => {
+    setEditingKategori(null);
+    setKategoriNama('');
+    setKategoriUrutan(String(kategoriList.length + 1));
+    setCategoryModalOpen(true);
+  };
+
+  const handleSaveCategory = async (e: FormEvent) => {
+    e.preventDefault();
+    const nama = kategoriNama.trim();
+    const urutan = Math.max(0, Math.round(Number(kategoriUrutan) || 0));
+    if (!nama) {
+      onNotify('error', 'Nama kategori tidak boleh kosong.');
+      return;
+    }
+
+    setSavingKategori(true);
+    try {
+      const nowIso = new Date().toISOString();
+      if (editingKategori) {
+        const oldName = editingKategori.nama;
+        await adaptiveMutate(
+          'update',
+          'kategori',
+          {
+            local_id: editingKategori.local_id ?? generateLocalId(),
+            nama,
+            urutan,
+            updated_at: nowIso,
+          },
+          { eq: { id: editingKategori.id, user_id: userId } }
+        );
+
+        if (oldName && oldName !== nama) {
+          const affected = menus.filter((m) => (m.kategori || '').trim() === oldName.trim());
+          for (const m of affected) {
+            await adaptiveMutate(
+              'update',
+              'menus',
+              { kategori: nama, updated_at: nowIso },
+              { eq: { id: m.id, user_id: userId } }
+            );
+          }
+        }
+      } else {
+        await adaptiveMutate('insert', 'kategori', {
+          id: generateCloudId(),
+          cloud_id: generateCloudId(),
+          local_id: generateLocalId(),
+          user_id: userId,
+          nama,
+          urutan,
+          updated_at: nowIso,
+        });
+      }
+
+      await onRefresh();
+      onNotify(
+        'success',
+        editingKategori
+          ? `Kategori "${nama}" berhasil diperbarui.`
+          : `Kategori "${nama}" berhasil ditambahkan.`
+      );
+      setEditingKategori(null);
+      setKategoriNama('');
+      setKategoriUrutan(String(kategoriList.length + 2));
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal menyimpan kategori menu.';
+      onNotify('error', msg);
+    } finally {
+      setSavingKategori(false);
+    }
+  };
+
+  const handleConfirmDeleteCategory = async () => {
+    if (!deleteKategoriTarget) return;
+    setDeletingKategori(true);
+    try {
+      const { error } = await supabase
+        .from('kategori')
+        .delete()
+        .eq('id', deleteKategoriTarget.id)
+        .eq('user_id', userId);
+      if (error) throw error;
+
+      await onRefresh();
+      onNotify('success', `Kategori "${deleteKategoriTarget.nama}" berhasil dihapus.`);
+      if (selectedCategory === deleteKategoriTarget.nama) {
+        setSelectedCategory('ALL');
+      }
+      setDeleteKategoriTarget(null);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal menghapus kategori.';
+      onNotify('error', msg);
+    } finally {
+      setDeletingKategori(false);
+    }
+  };
+
+  // Add-on CRUD Handlers
+  const openAddonManager = () => {
+    setEditingAddon(null);
+    setAddonNama('');
+    setAddonHarga('');
+    setAddonRecipes([]);
+    setAddonModalOpen(true);
+  };
+
+  const startEditAddon = (ao: AddOn) => {
+    setEditingAddon(ao);
+    setAddonNama(ao.nama || '');
+    setAddonHarga(String(ao.harga_tambahan ?? ao.harga ?? 0));
+    const related = resepAddOn.filter(
+      (ra) => ra.add_on_id === ao.id || (ao.local_id && ra.add_on_local_id === ao.local_id)
+    );
+    setAddonRecipes(
+      related
+        .map((ra) => {
+          const b = bahanBaku.find(
+            (item) =>
+              item.id === ra.bahan_id ||
+              item.id === ra.bahan_baku_id ||
+              (ra.bahan_local_id && item.local_id === ra.bahan_local_id)
+          );
+          if (!b) return null;
+          return {
+            bahanId: b.id,
+            jumlah: String(ra.jumlah_pakai ?? ra.jumlah ?? ra.takaran ?? 0),
+          };
+        })
+        .filter((r): r is RecipeDraftRow => Boolean(r))
+    );
+  };
+
+  const handleSaveAddon = async (e: FormEvent) => {
+    e.preventDefault();
+    const nama = addonNama.trim();
+    const hargaTambahan = Math.max(0, Math.round(Number(addonHarga) || 0));
+    if (!nama) {
+      onNotify('error', 'Nama add-on tidak boleh kosong.');
+      return;
+    }
+
+    setSavingAddon(true);
+    try {
+      const nowIso = new Date().toISOString();
+      const targetId = editingAddon?.id ?? generateCloudId();
+      const localId = editingAddon?.local_id ?? generateLocalId();
+
+      await adaptiveMutate(
+        'upsert',
+        'add_ons',
+        {
+          id: targetId,
+          cloud_id: editingAddon?.cloud_id ?? generateCloudId(),
+          local_id: localId,
+          user_id: userId,
+          nama,
+          harga_tambahan: hargaTambahan,
+          updated_at: nowIso,
+        },
+        { onConflict: 'id' }
+      );
+
+      const oldAoRecipes = resepAddOn.filter(
+        (ra) => ra.add_on_id === targetId || (localId && ra.add_on_local_id === localId)
+      );
+      for (const oldR of oldAoRecipes) {
+        await supabase.from('resep_add_on').delete().eq('id', oldR.id).eq('user_id', userId);
+      }
+
+      for (const row of addonRecipes) {
+        const qty = Number(row.jumlah);
+        if (!row.bahanId || !Number.isFinite(qty) || qty <= 0) continue;
+        const bahan = bahanBaku.find((b) => b.id === row.bahanId);
+        if (!bahan) continue;
+
+        await adaptiveMutate('insert', 'resep_add_on', {
+          id: generateCloudId(),
+          cloud_id: generateCloudId(),
+          local_id: generateLocalId(),
+          user_id: userId,
+          add_on_id: targetId,
+          add_on_local_id: localId,
+          bahan_id: bahan.id,
+          bahan_baku_id: bahan.id,
+          bahan_local_id: bahan.local_id ?? null,
+          jumlah_pakai: qty,
+          updated_at: nowIso,
+        });
+      }
+
+      await onRefresh();
+      onNotify(
+        'success',
+        editingAddon ? `Add-on "${nama}" diperbarui.` : `Add-on "${nama}" ditambahkan.`
+      );
+      setEditingAddon(null);
+      setAddonNama('');
+      setAddonHarga('');
+      setAddonRecipes([]);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal menyimpan add-on.';
+      onNotify('error', msg);
+    } finally {
+      setSavingAddon(false);
+    }
+  };
+
+  const handleConfirmDeleteAddon = async () => {
+    if (!deleteAddonTarget) return;
+    setDeletingAddon(true);
+    try {
+      const { error } = await supabase
+        .from('add_ons')
+        .delete()
+        .eq('id', deleteAddonTarget.id)
+        .eq('user_id', userId);
+      if (error) throw error;
+
+      await onRefresh();
+      onNotify('success', `Add-on "${deleteAddonTarget.nama}" berhasil dihapus.`);
+      setDeleteAddonTarget(null);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal menghapus add-on.';
+      onNotify('error', msg);
+    } finally {
+      setDeletingAddon(false);
     }
   };
 
@@ -239,9 +621,11 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
           try {
             await catatPengeluaranKas({
               userId,
-              kategori: 'Kulakan Produk Jadi',
+              kategori: 'BAHAN',
               keterangan: `Kulakan ${restockTarget.nama} (+${formatNumber(qty)} pcs)`,
               jumlah: totalExpense,
+              oleh: 'Owner (Backoffice)',
+              waktu: Date.now(),
               cloudId: generateCloudId(),
             });
           } catch (kasErr: unknown) {
@@ -293,24 +677,44 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-[#0F172A] tracking-tight">
-            Manajemen Menu &amp; Produk Jadi
+            Manajemen Menu &amp; Kategori
           </h1>
           <p className="text-sm text-[#475569] mt-1">
-            Kelola daftar harga jual, HPP, dan stok produk jadi yang otomatis tersinkron ke kasir Android.
+            Kelola daftar menu, kategori, resep racikan, add-on, dan stok produk jadi yang tersinkron ke kasir Android.
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={openAddModal}
-          className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#00A2E8] hover:bg-[#008AC7] text-white text-sm font-semibold rounded-xl transition-colors whitespace-nowrap shrink-0 self-start sm:self-auto"
-        >
-          <Plus className="w-4 h-4" />
-          Tambah Menu Baru
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5 self-start lg:self-auto">
+          <button
+            type="button"
+            onClick={openCategoryModal}
+            className="inline-flex items-center gap-2 px-3.5 py-2.5 bg-white hover:bg-[#E8F7FE] text-[#0077AD] border border-[#CBD9E6] text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap"
+          >
+            <FolderKanban className="w-4 h-4 text-[#00A2E8]" />
+            Kelola Kategori ({kategoriList.length})
+          </button>
+
+          <button
+            type="button"
+            onClick={openAddonManager}
+            className="inline-flex items-center gap-2 px-3.5 py-2.5 bg-white hover:bg-[#E8F7FE] text-[#0077AD] border border-[#CBD9E6] text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap"
+          >
+            <Sparkles className="w-4 h-4 text-[#00A2E8]" />
+            Kelola Add-On ({addOns.length})
+          </button>
+
+          <button
+            type="button"
+            onClick={openAddModal}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#00A2E8] hover:bg-[#008AC7] text-white text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap shrink-0"
+          >
+            <Plus className="w-4 h-4" />
+            Tambah Menu Baru
+          </button>
+        </div>
       </div>
 
       {/* Negative Stock Warning Card */}
@@ -434,6 +838,11 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
                   const hpp = Number(menu.hpp ?? 0);
                   const margin = hargaJual - hpp;
                   const marginPct = hargaJual > 0 ? (margin / hargaJual) * 100 : 0;
+                  const recipeCount = resepMenu.filter(
+                    (r) =>
+                      r.menu_id === menu.id ||
+                      (menu.local_id && r.menu_local_id === menu.local_id)
+                  ).length;
 
                   return (
                     <tr key={menu.id} className="hover:bg-[#F4F8FB] transition-colors">
@@ -476,7 +885,9 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
                             </span>
                           </span>
                         ) : (
-                          <span className="text-[#64748B]">Racikan Resep</span>
+                          <span className="text-[#64748B]">
+                            Racikan Resep{recipeCount > 0 ? ` (${recipeCount} bahan)` : ''}
+                          </span>
                         )}
                       </td>
                       <td className="py-3.5 px-5 text-right whitespace-nowrap">
@@ -660,7 +1071,7 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
                     </button>
                   </div>
 
-                  {form.is_produk_jadi && (
+                  {form.is_produk_jadi ? (
                     <div className="mt-4">
                       <label
                         htmlFor="menu-stok"
@@ -680,6 +1091,92 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
                         placeholder="0"
                         className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
                       />
+                    </div>
+                  ) : (
+                    <div className="mt-4 p-3.5 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0F172A]">
+                          <Layers className="w-3.5 h-3.5 text-[#00A2E8]" />
+                          <span>Resep Bahan Baku ({recipeRows.length})</span>
+                        </div>
+                        {bahanBaku.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setRecipeRows((prev) => [
+                                ...prev,
+                                { bahanId: bahanBaku[0].id, jumlah: '10' },
+                              ])
+                            }
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-[#0077AD] hover:underline"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            Tambah Bahan
+                          </button>
+                        )}
+                      </div>
+
+                      {recipeRows.length === 0 ? (
+                        <p className="text-xs text-[#64748B]">
+                          Belum ada komposisi bahan baku.{' '}
+                          {bahanBaku.length === 0 && 'Tambahkan bahan baku terlebih dahulu di tab Stok.'}
+                        </p>
+                      ) : (
+                        <div className="space-y-2">
+                          {recipeRows.map((row, idx) => {
+                            const selectedB = bahanBaku.find((b) => b.id === row.bahanId);
+                            return (
+                              <div key={idx} className="flex items-center gap-2">
+                                <select
+                                  value={row.bahanId}
+                                  onChange={(e) =>
+                                    setRecipeRows((prev) =>
+                                      prev.map((r, i) =>
+                                        i === idx ? { ...r, bahanId: e.target.value } : r
+                                      )
+                                    )
+                                  }
+                                  className="flex-1 px-2.5 py-1.5 bg-white border border-[#CBD9E6] rounded-lg text-xs text-[#0F172A]"
+                                >
+                                  {bahanBaku.map((b) => (
+                                    <option key={b.id} value={b.id}>
+                                      {b.nama} ({b.satuan})
+                                    </option>
+                                  ))}
+                                </select>
+                                <input
+                                  type="number"
+                                  min="0.01"
+                                  step="any"
+                                  value={row.jumlah}
+                                  onChange={(e) =>
+                                    setRecipeRows((prev) =>
+                                      prev.map((r, i) =>
+                                        i === idx ? { ...r, jumlah: e.target.value } : r
+                                      )
+                                    )
+                                  }
+                                  placeholder="Takaran"
+                                  className="w-20 px-2.5 py-1.5 bg-white border border-[#CBD9E6] rounded-lg text-xs font-mono"
+                                />
+                                <span className="text-[11px] text-[#64748B] w-10 truncate">
+                                  {selectedB?.satuan || ''}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setRecipeRows((prev) => prev.filter((_, i) => i !== idx))
+                                  }
+                                  aria-label="Hapus baris resep"
+                                  className="p-1 text-[#64748B] hover:text-red-600"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -704,6 +1201,319 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Kelola Kategori Menu Modal */}
+      {categoryModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="category-modal-title"
+        >
+          <div className="w-full max-w-lg bg-white border border-[#DCE7F0] rounded-2xl shadow-xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-[#E6EEF5]">
+              <div>
+                <h2 id="category-modal-title" className="text-lg font-bold text-[#0F172A]">
+                  Kelola Kategori Menu
+                </h2>
+                <p className="text-xs text-[#64748B] mt-0.5">
+                  Tambah, ubah urutan, atau hapus kategori kasir dengan <code className="font-mono">local_id</code> otomatis.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCategoryModalOpen(false)}
+                aria-label="Tutup kelola kategori"
+                className="p-1.5 rounded-lg text-[#64748B] hover:text-[#0F172A] hover:bg-[#F4F8FB]"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 overflow-y-auto space-y-5">
+              <form onSubmit={handleSaveCategory} className="p-4 rounded-xl bg-[#F4F8FB] border border-[#DCE7F0] space-y-3">
+                <span className="text-xs font-bold text-[#0F172A] block">
+                  {editingKategori ? `Edit Kategori: ${editingKategori.nama}` : 'Tambah Kategori Baru'}
+                </span>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <input
+                    type="text"
+                    required
+                    value={kategoriNama}
+                    onChange={(e) => setKategoriNama(e.target.value)}
+                    placeholder="Nama kategori..."
+                    className="sm:col-span-2 px-3 py-2 bg-white border border-[#CBD9E6] rounded-lg text-sm text-[#0F172A]"
+                  />
+                  <input
+                    type="number"
+                    min="0"
+                    value={kategoriUrutan}
+                    onChange={(e) => setKategoriUrutan(e.target.value)}
+                    placeholder="Urutan"
+                    aria-label="Urutan kategori"
+                    className="px-3 py-2 bg-white border border-[#CBD9E6] rounded-lg text-sm font-mono text-[#0F172A]"
+                  />
+                </div>
+                <div className="flex items-center justify-end gap-2">
+                  {editingKategori && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingKategori(null);
+                        setKategoriNama('');
+                        setKategoriUrutan(String(kategoriList.length + 1));
+                      }}
+                      className="px-3 py-1.5 text-xs font-medium text-[#475569] bg-white border border-[#CBD9E6] rounded-lg"
+                    >
+                      Batal Edit
+                    </button>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={savingKategori}
+                    className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-lg disabled:opacity-60"
+                  >
+                    {savingKategori && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    {editingKategori ? 'Perbarui Kategori' : 'Tambah Kategori'}
+                  </button>
+                </div>
+              </form>
+
+              <div className="divide-y divide-[#EAF1F7] border border-[#E6EEF5] rounded-xl overflow-hidden">
+                {kategoriList.length === 0 ? (
+                  <p className="p-6 text-center text-xs text-[#64748B]">
+                    Belum ada data di tabel kategori. Tambahkan kategori pertama di atas.
+                  </p>
+                ) : (
+                  kategoriList.map((kat) => (
+                    <div
+                      key={kat.id}
+                      className="px-4 py-3 flex items-center justify-between gap-3 bg-white hover:bg-[#F4F8FB]"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span className="px-2 py-0.5 text-[11px] font-mono font-bold bg-[#F4F8FB] border border-[#DCE7F0] rounded text-[#0077AD]">
+                          #{kat.urutan ?? '-'}
+                        </span>
+                        <span className="text-sm font-semibold text-[#0F172A] truncate">
+                          {kat.nama}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingKategori(kat);
+                            setKategoriNama(kat.nama);
+                            setKategoriUrutan(String(kat.urutan ?? 1));
+                          }}
+                          className="p-1.5 text-[#0077AD] hover:bg-[#E8F7FE] rounded-lg"
+                          aria-label={`Edit kategori ${kat.nama}`}
+                        >
+                          <Edit3 className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeleteKategoriTarget(kat)}
+                          className="p-1.5 text-[#64748B] hover:text-red-600 hover:bg-red-50 rounded-lg"
+                          aria-label={`Hapus kategori ${kat.nama}`}
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Kelola Add-On Modal */}
+      {addonModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="addon-modal-title"
+        >
+          <div className="w-full max-w-lg bg-white border border-[#DCE7F0] rounded-2xl shadow-xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-[#E6EEF5]">
+              <div>
+                <h2 id="addon-modal-title" className="text-lg font-bold text-[#0F172A]">
+                  Kelola Add-On / Topping
+                </h2>
+                <p className="text-xs text-[#64748B] mt-0.5">
+                  Tersinkron ke kasir Android beserta komposisi bahan bakunya (<code className="font-mono">resep_add_on</code>).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAddonModalOpen(false)}
+                aria-label="Tutup kelola add-on"
+                className="p-1.5 rounded-lg text-[#64748B] hover:text-[#0F172A] hover:bg-[#F4F8FB]"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 overflow-y-auto space-y-5">
+              <form onSubmit={handleSaveAddon} className="p-4 rounded-xl bg-[#F4F8FB] border border-[#DCE7F0] space-y-3">
+                <span className="text-xs font-bold text-[#0F172A] block">
+                  {editingAddon ? `Edit Add-On: ${editingAddon.nama}` : 'Tambah Add-On Baru'}
+                </span>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <input
+                    type="text"
+                    required
+                    value={addonNama}
+                    onChange={(e) => setAddonNama(e.target.value)}
+                    placeholder="Contoh: Extra Espresso Shot"
+                    className="sm:col-span-2 px-3 py-2 bg-white border border-[#CBD9E6] rounded-lg text-sm text-[#0F172A]"
+                  />
+                  <input
+                    type="number"
+                    min="0"
+                    step="100"
+                    required
+                    value={addonHarga}
+                    onChange={(e) => setAddonHarga(e.target.value)}
+                    placeholder="Harga (Rp)"
+                    className="px-3 py-2 bg-white border border-[#CBD9E6] rounded-lg text-sm font-mono text-[#0F172A]"
+                  />
+                </div>
+
+                {bahanBaku.length > 0 && (
+                  <div className="space-y-2 pt-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-[#475569]">Resep Bahan Add-On</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAddonRecipes((prev) => [
+                            ...prev,
+                            { bahanId: bahanBaku[0].id, jumlah: '10' },
+                          ])
+                        }
+                        className="text-[#0077AD] font-semibold hover:underline"
+                      >
+                        + Tambah Bahan
+                      </button>
+                    </div>
+                    {addonRecipes.map((row, idx) => (
+                      <div key={idx} className="flex items-center gap-2">
+                        <select
+                          value={row.bahanId}
+                          onChange={(e) =>
+                            setAddonRecipes((prev) =>
+                              prev.map((r, i) => (i === idx ? { ...r, bahanId: e.target.value } : r))
+                            )
+                          }
+                          className="flex-1 px-2.5 py-1.5 bg-white border border-[#CBD9E6] rounded-lg text-xs"
+                        >
+                          {bahanBaku.map((b) => (
+                            <option key={b.id} value={b.id}>
+                              {b.nama} ({b.satuan})
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="number"
+                          min="0.01"
+                          step="any"
+                          value={row.jumlah}
+                          onChange={(e) =>
+                            setAddonRecipes((prev) =>
+                              prev.map((r, i) => (i === idx ? { ...r, jumlah: e.target.value } : r))
+                            )
+                          }
+                          className="w-20 px-2.5 py-1.5 bg-white border border-[#CBD9E6] rounded-lg text-xs font-mono"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setAddonRecipes((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                          className="p-1 text-[#64748B] hover:text-red-600"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2">
+                  {editingAddon && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingAddon(null);
+                        setAddonNama('');
+                        setAddonHarga('');
+                        setAddonRecipes([]);
+                      }}
+                      className="px-3 py-1.5 text-xs font-medium text-[#475569] bg-white border border-[#CBD9E6] rounded-lg"
+                    >
+                      Batal Edit
+                    </button>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={savingAddon}
+                    className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-lg disabled:opacity-60"
+                  >
+                    {savingAddon && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    {editingAddon ? 'Perbarui Add-On' : 'Simpan Add-On'}
+                  </button>
+                </div>
+              </form>
+
+              <div className="divide-y divide-[#EAF1F7] border border-[#E6EEF5] rounded-xl overflow-hidden">
+                {addOns.length === 0 ? (
+                  <p className="p-6 text-center text-xs text-[#64748B]">
+                    Belum ada add-on atau topping terdaftar.
+                  </p>
+                ) : (
+                  addOns.map((ao) => (
+                    <div
+                      key={ao.id}
+                      className="px-4 py-3 flex items-center justify-between gap-3 bg-white hover:bg-[#F4F8FB]"
+                    >
+                      <div className="min-w-0">
+                        <span className="text-sm font-semibold text-[#0F172A] block truncate">
+                          {ao.nama}
+                        </span>
+                        <span className="text-xs font-mono text-[#0077AD]">
+                          +{formatRupiah(ao.harga_tambahan ?? ao.harga ?? 0)}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => startEditAddon(ao)}
+                          className="p-1.5 text-[#0077AD] hover:bg-[#E8F7FE] rounded-lg"
+                          aria-label={`Edit add-on ${ao.nama}`}
+                        >
+                          <Edit3 className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeleteAddonTarget(ao)}
+                          className="p-1.5 text-[#64748B] hover:text-red-600 hover:bg-red-50 rounded-lg"
+                          aria-label={`Hapus add-on ${ao.nama}`}
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
           </div>
         </div>
       )}
@@ -769,7 +1579,7 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
                     className="mt-0.5 rounded border-[#CBD9E6] text-[#00A2E8] focus:ring-[#00A2E8]"
                   />
                   <span className="text-xs text-[#475569] leading-relaxed">
-                    Catat juga sebagai <span className="font-semibold text-[#0F172A]">Pengeluaran Kas Kulakan</span> (otomatis menyertakan <code className="font-mono">cloud_id</code>).
+                    Catat juga sebagai <span className="font-semibold text-[#0F172A]">Pengeluaran Kas Kulakan</span> (otomatis menyertakan <code className="font-mono">cloud_id</code> &amp; <code className="font-mono">local_id</code>).
                   </span>
                 </label>
 
@@ -815,7 +1625,7 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
         </div>
       )}
 
-      {/* Delete Confirmation Modal */}
+      {/* Delete Menu Confirmation Modal */}
       <ConfirmModal
         open={Boolean(deleteTarget)}
         title="Hapus Menu?"
@@ -824,6 +1634,28 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
         loading={deleting}
         onConfirm={handleConfirmDelete}
         onCancel={() => setDeleteTarget(null)}
+      />
+
+      {/* Delete Category Confirmation Modal */}
+      <ConfirmModal
+        open={Boolean(deleteKategoriTarget)}
+        title="Hapus Kategori Menu?"
+        description={`Kategori "${deleteKategoriTarget?.nama ?? ''}" akan dihapus dari daftar kategori.`}
+        confirmLabel="Ya, Hapus Kategori"
+        loading={deletingKategori}
+        onConfirm={handleConfirmDeleteCategory}
+        onCancel={() => setDeleteKategoriTarget(null)}
+      />
+
+      {/* Delete Add-on Confirmation Modal */}
+      <ConfirmModal
+        open={Boolean(deleteAddonTarget)}
+        title="Hapus Add-On?"
+        description={`Add-on "${deleteAddonTarget?.nama ?? ''}" akan dihapus dari daftar topping kasir.`}
+        confirmLabel="Ya, Hapus Add-On"
+        loading={deletingAddon}
+        onConfirm={handleConfirmDeleteAddon}
+        onCancel={() => setDeleteAddonTarget(null)}
       />
     </div>
   );

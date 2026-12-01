@@ -11,16 +11,30 @@ import {
   UtensilsCrossed,
 } from 'lucide-react';
 import {
+  adaptiveMutate,
   supabase,
+  type AddOn,
   type BahanBaku,
   type HoldOrder,
+  type Karyawan,
+  type Kategori,
   type LogStok,
   type MenuItem,
+  type PengeluaranKas,
   type Profile,
+  type ResepAddOn,
+  type ResepMenu,
   type ShiftKasir,
   type Transaksi,
+  type WasteLog,
 } from './lib/supabase';
-import { formatNumber, formatRupiah, isLowStock, normalizeTimestamp } from './utils/format';
+import {
+  formatNumber,
+  formatRupiah,
+  getSortableTimeMs,
+  isLowStock,
+  normalizeTimestamp,
+} from './utils/format';
 import { AuthView } from './components/AuthView';
 import { DashboardPage } from './components/DashboardPage';
 import { MenuPage } from './components/MenuPage';
@@ -40,6 +54,7 @@ const NAV_ITEMS: { id: NavTab; label: string; shortLabel: string; icon: typeof B
 type SyncRecord = {
   id: string;
   cloud_id?: string | null;
+  local_id?: number | null;
 };
 
 function mergeRealtimeRecord<T extends SyncRecord>(
@@ -56,7 +71,8 @@ function mergeRealtimeRecord<T extends SyncRecord>(
     const existingIdx = prev.findIndex(
       (item) =>
         item.id === incoming.id ||
-        (Boolean(incoming.cloud_id) && item.cloud_id === incoming.cloud_id)
+        (Boolean(incoming.cloud_id) && item.cloud_id === incoming.cloud_id) ||
+        (Boolean(incoming.local_id) && item.local_id === incoming.local_id)
     );
 
     if (existingIdx >= 0) {
@@ -66,26 +82,16 @@ function mergeRealtimeRecord<T extends SyncRecord>(
     }
   } else if (payload.eventType === 'DELETE') {
     const removed = payload.old as Partial<T> | undefined;
-    if (!removed?.id && !removed?.cloud_id) return prev;
+    if (!removed?.id && !removed?.cloud_id && !removed?.local_id) return prev;
     next = prev.filter(
       (item) =>
         item.id !== removed.id &&
-        (!removed.cloud_id || item.cloud_id !== removed.cloud_id)
+        (!removed.cloud_id || item.cloud_id !== removed.cloud_id) &&
+        (!removed.local_id || item.local_id !== removed.local_id)
     );
   }
 
   return sortFn ? [...next].sort(sortFn) : next;
-}
-
-function getSortableTimeMs(value: unknown): number {
-  if (typeof value === 'number') return normalizeTimestamp(value);
-  if (typeof value === 'string') {
-    const numeric = Number(value);
-    if (Number.isFinite(numeric) && numeric > 0) return normalizeTimestamp(numeric);
-    const parsed = Date.parse(value);
-    return Number.isFinite(parsed) ? parsed : 0;
-  }
-  return 0;
 }
 
 const sortTransaksiDesc = (a: Transaksi, b: Transaksi) =>
@@ -94,16 +100,31 @@ const sortTransaksiDesc = (a: Transaksi, b: Transaksi) =>
 const sortByNamaAsc = <T extends { nama?: string | null }>(a: T, b: T) =>
   (a.nama || '').localeCompare(b.nama || '', 'id-ID');
 
+const sortKategoriAsc = (a: Kategori, b: Kategori) => {
+  const orderDiff = Number(a.urutan ?? 9999) - Number(b.urutan ?? 9999);
+  if (orderDiff !== 0) return orderDiff;
+  return (a.nama || '').localeCompare(b.nama || '', 'id-ID');
+};
+
 const sortLogStokDesc = (a: LogStok, b: LogStok) =>
-  getSortableTimeMs(b.tanggal ?? b.created_at) - getSortableTimeMs(a.tanggal ?? a.created_at);
+  getSortableTimeMs(b.waktu ?? b.tanggal ?? b.created_at) -
+  getSortableTimeMs(a.waktu ?? a.tanggal ?? a.created_at);
 
 const sortShiftDesc = (a: ShiftKasir, b: ShiftKasir) =>
   getSortableTimeMs(b.waktu_buka ?? b.updated_at ?? b.created_at) -
   getSortableTimeMs(a.waktu_buka ?? a.updated_at ?? a.created_at);
 
 const sortHoldOrderDesc = (a: HoldOrder, b: HoldOrder) =>
-  getSortableTimeMs(b.updated_at ?? b.created_at) -
-  getSortableTimeMs(a.updated_at ?? a.created_at);
+  getSortableTimeMs(b.waktu_simpan ?? b.updated_at ?? b.created_at) -
+  getSortableTimeMs(a.waktu_simpan ?? a.updated_at ?? a.created_at);
+
+const sortPengeluaranDesc = (a: PengeluaranKas, b: PengeluaranKas) =>
+  getSortableTimeMs(b.waktu ?? b.tanggal ?? b.created_at) -
+  getSortableTimeMs(a.waktu ?? a.tanggal ?? a.created_at);
+
+const sortWasteDesc = (a: WasteLog, b: WasteLog) =>
+  getSortableTimeMs(b.waktu ?? b.tanggal ?? b.created_at) -
+  getSortableTimeMs(a.waktu ?? a.tanggal ?? a.created_at);
 
 export default function App() {
   const [session, setSession] = useState<Session | null>(null);
@@ -112,8 +133,15 @@ export default function App() {
 
   const [profile, setProfile] = useState<Profile | null>(null);
   const [menus, setMenus] = useState<MenuItem[]>([]);
+  const [kategoriList, setKategoriList] = useState<Kategori[]>([]);
+  const [karyawan, setKaryawan] = useState<Karyawan[]>([]);
   const [bahanBaku, setBahanBaku] = useState<BahanBaku[]>([]);
+  const [resepMenu, setResepMenu] = useState<ResepMenu[]>([]);
+  const [addOns, setAddOns] = useState<AddOn[]>([]);
+  const [resepAddOn, setResepAddOn] = useState<ResepAddOn[]>([]);
   const [transaksi, setTransaksi] = useState<Transaksi[]>([]);
+  const [pengeluaranKas, setPengeluaranKas] = useState<PengeluaranKas[]>([]);
+  const [wasteLog, setWasteLog] = useState<WasteLog[]>([]);
   const [shiftKasir, setShiftKasir] = useState<ShiftKasir[]>([]);
   const [logStok, setLogStok] = useState<LogStok[]>([]);
   const [holdOrders, setHoldOrders] = useState<HoldOrder[]>([]);
@@ -161,8 +189,15 @@ export default function App() {
       if (!nextSession) {
         setProfile(null);
         setMenus([]);
+        setKategoriList([]);
+        setKaryawan([]);
         setBahanBaku([]);
+        setResepMenu([]);
+        setAddOns([]);
+        setResepAddOn([]);
         setTransaksi([]);
+        setPengeluaranKas([]);
+        setWasteLog([]);
         setShiftKasir([]);
         setLogStok([]);
         setHoldOrders([]);
@@ -195,13 +230,16 @@ export default function App() {
           shiftRes,
           logStokRes,
           holdRes,
+          karyawanRes,
+          kategoriRes,
+          pengeluaranRes,
+          wasteRes,
+          resepMenuRes,
+          addOnsRes,
+          resepAddOnRes,
         ] = await Promise.all([
           supabase.from('profiles').select('*').eq('id', userId).maybeSingle(),
-          supabase
-            .from('menus')
-            .select('*')
-            .eq('user_id', userId)
-            .order('nama', { ascending: true }),
+          supabase.from('menus').select('*').eq('user_id', userId).order('nama', { ascending: true }),
           supabase
             .from('bahan_baku')
             .select('*')
@@ -212,9 +250,16 @@ export default function App() {
             .select('*')
             .eq('user_id', userId)
             .order('tanggal', { ascending: false }),
-          supabase.from('shift_kasir').select('*').eq('user_id', userId).limit(100),
-          supabase.from('log_stok').select('*').eq('user_id', userId).limit(150),
+          supabase.from('shift_kasir').select('*').eq('user_id', userId).limit(150),
+          supabase.from('log_stok').select('*').eq('user_id', userId).limit(200),
           supabase.from('hold_orders').select('*').eq('user_id', userId).limit(100),
+          supabase.from('karyawan').select('*').eq('user_id', userId),
+          supabase.from('kategori').select('*').eq('user_id', userId),
+          supabase.from('pengeluaran_kas').select('*').eq('user_id', userId).limit(300),
+          supabase.from('waste_log').select('*').eq('user_id', userId).limit(300),
+          supabase.from('resep_menu').select('*').eq('user_id', userId),
+          supabase.from('add_ons').select('*').eq('user_id', userId),
+          supabase.from('resep_add_on').select('*').eq('user_id', userId),
         ]);
 
         if (profileRes.error) throw profileRes.error;
@@ -228,25 +273,41 @@ export default function App() {
             (session.user.user_metadata?.nama_toko as string | undefined) ||
             session.user.email?.split('@')[0] ||
             'Kedai Qilo';
-          const { data: createdProfile } = await supabase
-            .from('profiles')
-            .upsert(
+          const nowIso = new Date().toISOString();
+          try {
+            await adaptiveMutate(
+              'upsert',
+              'profiles',
               {
                 id: userId,
                 nama_toko: fallbackName,
                 owner_pin: '123456',
-                updated_at: new Date().toISOString(),
+                pin_owner: '123456',
+                updated_at: nowIso,
               },
               { onConflict: 'id' }
-            )
-            .select('*')
-            .maybeSingle();
-          resolvedProfile = (createdProfile as Profile | null) ?? {
-            id: userId,
-            nama_toko: fallbackName,
-            owner_pin: '123456',
-            updated_at: new Date().toISOString(),
-          };
+            );
+            const { data: createdProfile } = await supabase
+              .from('profiles')
+              .select('*')
+              .eq('id', userId)
+              .maybeSingle();
+            resolvedProfile = (createdProfile as Profile | null) ?? {
+              id: userId,
+              nama_toko: fallbackName,
+              owner_pin: '123456',
+              pin_owner: '123456',
+              updated_at: nowIso,
+            };
+          } catch {
+            resolvedProfile = {
+              id: userId,
+              nama_toko: fallbackName,
+              owner_pin: '123456',
+              pin_owner: '123456',
+              updated_at: nowIso,
+            };
+          }
         }
 
         setProfile(resolvedProfile);
@@ -262,6 +323,27 @@ export default function App() {
         }
         if (!holdRes.error && holdRes.data) {
           setHoldOrders((holdRes.data as HoldOrder[]).sort(sortHoldOrderDesc));
+        }
+        if (!karyawanRes.error && karyawanRes.data) {
+          setKaryawan((karyawanRes.data as Karyawan[]).sort(sortByNamaAsc));
+        }
+        if (!kategoriRes.error && kategoriRes.data) {
+          setKategoriList((kategoriRes.data as Kategori[]).sort(sortKategoriAsc));
+        }
+        if (!pengeluaranRes.error && pengeluaranRes.data) {
+          setPengeluaranKas((pengeluaranRes.data as PengeluaranKas[]).sort(sortPengeluaranDesc));
+        }
+        if (!wasteRes.error && wasteRes.data) {
+          setWasteLog((wasteRes.data as WasteLog[]).sort(sortWasteDesc));
+        }
+        if (!resepMenuRes.error && resepMenuRes.data) {
+          setResepMenu(resepMenuRes.data as ResepMenu[]);
+        }
+        if (!addOnsRes.error && addOnsRes.data) {
+          setAddOns((addOnsRes.data as AddOn[]).sort(sortByNamaAsc));
+        }
+        if (!resepAddOnRes.error && resepAddOnRes.data) {
+          setResepAddOn(resepAddOnRes.data as ResepAddOn[]);
         }
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Gagal memuat data dari Supabase.';
@@ -347,7 +429,7 @@ export default function App() {
         (payload) => {
           const typedPayload = payload as RealtimePostgresChangesPayload<LogStok>;
           setLogStok((prev) =>
-            mergeRealtimeRecord(prev, typedPayload, sortLogStokDesc).slice(0, 150)
+            mergeRealtimeRecord(prev, typedPayload, sortLogStokDesc).slice(0, 200)
           );
         }
       )
@@ -357,6 +439,64 @@ export default function App() {
         (payload) => {
           const typedPayload = payload as RealtimePostgresChangesPayload<HoldOrder>;
           setHoldOrders((prev) => mergeRealtimeRecord(prev, typedPayload, sortHoldOrderDesc));
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'karyawan', filter: `user_id=eq.${userId}` },
+        (payload) => {
+          const typedPayload = payload as RealtimePostgresChangesPayload<Karyawan>;
+          setKaryawan((prev) => mergeRealtimeRecord(prev, typedPayload, sortByNamaAsc));
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'kategori', filter: `user_id=eq.${userId}` },
+        (payload) => {
+          const typedPayload = payload as RealtimePostgresChangesPayload<Kategori>;
+          setKategoriList((prev) => mergeRealtimeRecord(prev, typedPayload, sortKategoriAsc));
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'pengeluaran_kas', filter: `user_id=eq.${userId}` },
+        (payload) => {
+          const typedPayload = payload as RealtimePostgresChangesPayload<PengeluaranKas>;
+          setPengeluaranKas((prev) =>
+            mergeRealtimeRecord(prev, typedPayload, sortPengeluaranDesc)
+          );
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'waste_log', filter: `user_id=eq.${userId}` },
+        (payload) => {
+          const typedPayload = payload as RealtimePostgresChangesPayload<WasteLog>;
+          setWasteLog((prev) => mergeRealtimeRecord(prev, typedPayload, sortWasteDesc));
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'resep_menu', filter: `user_id=eq.${userId}` },
+        (payload) => {
+          const typedPayload = payload as RealtimePostgresChangesPayload<ResepMenu>;
+          setResepMenu((prev) => mergeRealtimeRecord(prev, typedPayload));
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'add_ons', filter: `user_id=eq.${userId}` },
+        (payload) => {
+          const typedPayload = payload as RealtimePostgresChangesPayload<AddOn>;
+          setAddOns((prev) => mergeRealtimeRecord(prev, typedPayload, sortByNamaAsc));
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'resep_add_on', filter: `user_id=eq.${userId}` },
+        (payload) => {
+          const typedPayload = payload as RealtimePostgresChangesPayload<ResepAddOn>;
+          setResepAddOn((prev) => mergeRealtimeRecord(prev, typedPayload));
         }
       )
       .on(
@@ -562,8 +702,13 @@ export default function App() {
             <DashboardPage
               userId={userId}
               transaksi={transaksi}
+              pengeluaranKas={pengeluaranKas}
+              wasteLog={wasteLog}
               bahanBaku={bahanBaku}
               menus={menus}
+              resepMenu={resepMenu}
+              addOns={addOns}
+              resepAddOn={resepAddOn}
               shiftKasir={shiftKasir}
               holdOrders={holdOrders}
               loading={dataLoading}
@@ -576,6 +721,11 @@ export default function App() {
             <MenuPage
               userId={userId}
               menus={menus}
+              kategoriList={kategoriList}
+              bahanBaku={bahanBaku}
+              resepMenu={resepMenu}
+              addOns={addOns}
+              resepAddOn={resepAddOn}
               loading={dataLoading}
               onRefresh={() => fetchAllData(true)}
               onNotify={notify}
@@ -599,9 +749,16 @@ export default function App() {
               userId={userId}
               userEmail={userEmail}
               profile={profile}
+              karyawan={karyawan}
+              kategoriList={kategoriList}
               menus={menus}
               bahanBaku={bahanBaku}
+              resepMenu={resepMenu}
+              addOns={addOns}
+              resepAddOn={resepAddOn}
               transaksi={transaksi}
+              pengeluaranKas={pengeluaranKas}
+              wasteLog={wasteLog}
               shiftKasir={shiftKasir}
               logStok={logStok}
               holdOrders={holdOrders}
