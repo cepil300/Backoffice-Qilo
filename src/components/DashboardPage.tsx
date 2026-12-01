@@ -1,6 +1,7 @@
 import { useMemo, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
+  Calendar,
   Clock,
   Download,
   Loader2,
@@ -34,7 +35,7 @@ import {
 } from '../utils/format';
 import { SalesChart, type DailySalesPoint } from './SalesChart';
 
-type TimeRange = 'today' | '7d' | 'month' | 'all';
+type TimeRange = 'today' | '7d' | 'month' | 'all' | 'custom';
 
 interface DashboardPageProps {
   userId?: string;
@@ -53,7 +54,24 @@ const TIME_RANGES: { id: TimeRange; label: string }[] = [
   { id: '7d', label: '7 Hari Terakhir' },
   { id: 'month', label: 'Bulan Ini' },
   { id: 'all', label: 'Semua Waktu' },
+  { id: 'custom', label: 'Rentang Tanggal' },
 ];
+
+function toLocalDateInput(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function parseLocalDateBoundary(dateStr: string, endOfDay: boolean): number | null {
+  if (!dateStr) return null;
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (!y || !m || !d) return null;
+  return endOfDay
+    ? new Date(y, m - 1, d, 23, 59, 59, 999).getTime()
+    : new Date(y, m - 1, d, 0, 0, 0, 0).getTime();
+}
 
 const EXPENSE_CATEGORIES = [
   'Kulakan Bahan Baku',
@@ -75,6 +93,12 @@ export function DashboardPage({
   onNotify,
 }: DashboardPageProps) {
   const [range, setRange] = useState<TimeRange>('7d');
+  const [customStart, setCustomStart] = useState<string>(() => {
+    const d = new Date();
+    d.setDate(d.getDate() - 6);
+    return toLocalDateInput(d);
+  });
+  const [customEnd, setCustomEnd] = useState<string>(() => toLocalDateInput(new Date()));
   const [searchQuery, setSearchQuery] = useState('');
   const [paymentFilter, setPaymentFilter] = useState<string>('ALL');
   const [selectedReceipt, setSelectedReceipt] = useState<Transaksi | null>(null);
@@ -92,6 +116,17 @@ export function DashboardPage({
     const startOf7Days = startOfToday - 6 * 24 * 60 * 60 * 1000;
     const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
 
+    const rawStartMs = range === 'custom' ? parseLocalDateBoundary(customStart, false) : null;
+    const rawEndMs = range === 'custom' ? parseLocalDateBoundary(customEnd, true) : null;
+    const customStartMs =
+      rawStartMs !== null && rawEndMs !== null && rawStartMs > rawEndMs
+        ? parseLocalDateBoundary(customEnd, false)
+        : rawStartMs;
+    const customEndMs =
+      rawStartMs !== null && rawEndMs !== null && rawStartMs > rawEndMs
+        ? parseLocalDateBoundary(customStart, true)
+        : rawEndMs;
+
     return transaksi.filter((t) => {
       if (range === 'all') return true;
       const ms = normalizeTimestamp(t.tanggal);
@@ -99,9 +134,14 @@ export function DashboardPage({
       if (range === 'today') return ms >= startOfToday;
       if (range === '7d') return ms >= startOf7Days;
       if (range === 'month') return ms >= startOfMonth;
+      if (range === 'custom') {
+        if (customStartMs !== null && ms < customStartMs) return false;
+        if (customEndMs !== null && ms > customEndMs) return false;
+        return true;
+      }
       return true;
     });
-  }, [transaksi, range]);
+  }, [transaksi, range, customStart, customEnd]);
 
   const paymentMethods = useMemo(() => {
     const set = new Set<string>();
@@ -222,7 +262,11 @@ export function DashboardPage({
     });
 
     const stamp = new Date().toISOString().slice(0, 10);
-    downloadCsv(`laporan-penjualan-qilo-${range}-${stamp}.csv`, headers, rows);
+    const rangeSlug =
+      range === 'custom'
+        ? `${customStart || 'awal'}-sd-${customEnd || 'akhir'}`
+        : range;
+    downloadCsv(`laporan-penjualan-qilo-${rangeSlug}-${stamp}.csv`, headers, rows);
     onNotify('success', `Berhasil mengekspor ${tableRows.length} transaksi ke CSV.`);
   };
 
@@ -296,26 +340,53 @@ export function DashboardPage({
             </button>
           )}
 
-          <div
-            className="inline-flex flex-wrap items-center gap-1 p-1 bg-white border border-[#DCE7F0] rounded-xl"
-            role="group"
-            aria-label="Filter rentang waktu"
-          >
-            {TIME_RANGES.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setRange(item.id)}
-                className={`px-3.5 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
-                  range === item.id
-                    ? 'bg-[#00A2E8] text-white'
-                    : 'text-[#475569] hover:text-[#0F172A] hover:bg-[#F4F8FB]'
-                }`}
-              >
-                {item.label}
-              </button>
-            ))}
+          <div className="relative">
+            <Calendar className="w-4 h-4 text-[#00A2E8] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <select
+              value={range}
+              onChange={(e) => setRange(e.target.value as TimeRange)}
+              aria-label="Filter rentang waktu"
+              className="pl-9 pr-8 py-2 text-xs sm:text-sm font-medium bg-white border border-[#DCE7F0] rounded-xl text-[#0F172A] focus:outline-none focus:border-[#00A2E8] cursor-pointer"
+            >
+              {TIME_RANGES.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.label}
+                </option>
+              ))}
+            </select>
           </div>
+
+          {range === 'custom' && (
+            <div className="flex flex-wrap items-center gap-2 bg-white border border-[#DCE7F0] rounded-xl px-3 py-1.5">
+              <div className="flex items-center gap-1.5">
+                <label htmlFor="filter-start-date" className="text-xs text-[#64748B] font-medium">
+                  Dari
+                </label>
+                <input
+                  id="filter-start-date"
+                  type="date"
+                  value={customStart}
+                  max={customEnd || undefined}
+                  onChange={(e) => setCustomStart(e.target.value)}
+                  className="px-2 py-1 text-xs sm:text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-lg text-[#0F172A] font-mono focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                />
+              </div>
+              <span className="text-xs text-[#94A3B8]">-</span>
+              <div className="flex items-center gap-1.5">
+                <label htmlFor="filter-end-date" className="text-xs text-[#64748B] font-medium">
+                  Sampai
+                </label>
+                <input
+                  id="filter-end-date"
+                  type="date"
+                  value={customEnd}
+                  min={customStart || undefined}
+                  onChange={(e) => setCustomEnd(e.target.value)}
+                  className="px-2 py-1 text-xs sm:text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-lg text-[#0F172A] font-mono focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                />
+              </div>
+            </div>
+          )}
         </div>
       </div>
 

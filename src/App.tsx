@@ -379,7 +379,7 @@ export default function App() {
     try {
       const { error } = await supabase.auth.signOut();
       if (error) throw error;
-      notify('info', 'Anda telah keluar dari sesi Qilo POS Backoffice.');
+      notify('info', 'Anda telah keluar dari sesi Qilo Point of Sale.');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Gagal keluar dari akun.';
       notify('error', msg);
@@ -410,7 +410,7 @@ export default function App() {
   if (!session) {
     return (
       <>
-        <AuthView onAuthSuccess={() => notify('success', 'Berhasil masuk ke Qilo POS Backoffice.')} />
+        <AuthView onAuthSuccess={() => notify('success', 'Berhasil masuk ke Qilo Point of Sale.')} />
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       </>
     );
@@ -430,7 +430,7 @@ export default function App() {
               <span className="text-base font-bold text-[#0F172A] block truncate">
                 {storeName}
               </span>
-              <span className="text-xs text-[#64748B] block truncate">Qilo POS Backoffice</span>
+              <span className="text-xs text-[#64748B] block truncate">Qilo Point of Sale</span>
             </div>
           </div>
         </div>
