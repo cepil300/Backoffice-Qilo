@@ -1,0 +1,6 @@
+{
+  "name": "Qilo POS Backoffice",
+  "description": "Backoffice web real-time untuk memantau laporan penjualan, mengelola daftar menu, dan mengontrol stok bahan baku Qilo POS.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
