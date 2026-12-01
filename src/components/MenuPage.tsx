@@ -1,6 +1,12 @@
 import { useMemo, useState, type FormEvent } from 'react';
-import { Coffee, Edit3, Loader2, Plus, Search, Trash2, X } from 'lucide-react';
-import { supabase, type MenuItem } from '../lib/supabase';
+import { AlertTriangle, ArrowUpCircle, Coffee, Edit3, Loader2, Plus, Search, Trash2, X } from 'lucide-react';
+import {
+  catatPengeluaranKas,
+  generateCloudId,
+  sesuaikanStokMenu,
+  supabase,
+  type MenuItem,
+} from '../lib/supabase';
 import { formatNumber, formatRupiah } from '../utils/format';
 import { ConfirmModal } from './ConfirmModal';
 
@@ -22,6 +28,7 @@ const DEFAULT_CATEGORIES = [
 
 interface MenuFormState {
   id: string | null;
+  cloud_id: string | null;
   nama: string;
   kategori: string;
   harga_jual: string;
@@ -32,6 +39,7 @@ interface MenuFormState {
 
 const EMPTY_FORM: MenuFormState = {
   id: null,
+  cloud_id: null,
   nama: '',
   kategori: 'Kopi & Espresso',
   harga_jual: '',
@@ -46,6 +54,13 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
   const [modalOpen, setModalOpen] = useState(false);
   const [form, setForm] = useState<MenuFormState>(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
+
+  // Restock Produk Jadi modal
+  const [restockTarget, setRestockTarget] = useState<MenuItem | null>(null);
+  const [tambahStokMenu, setTambahStokMenu] = useState('');
+  const [catatKasKulakan, setCatatKasKulakan] = useState(false);
+  const [hargaKulakanPerPcs, setHargaKulakanPerPcs] = useState('');
+  const [savingRestock, setSavingRestock] = useState(false);
 
   const [deleteTarget, setDeleteTarget] = useState<MenuItem | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -77,6 +92,11 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
     });
   }, [menus, searchQuery, selectedCategory]);
 
+  const negativeStockMenus = useMemo(
+    () => menus.filter((m) => m.is_produk_jadi && Number(m.stok_langsung ?? 0) < 0),
+    [menus]
+  );
+
   const openAddModal = () => {
     setForm(EMPTY_FORM);
     setModalOpen(true);
@@ -85,6 +105,7 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
   const openEditModal = (menu: MenuItem) => {
     setForm({
       id: menu.id,
+      cloud_id: menu.cloud_id ?? null,
       nama: menu.nama || '',
       kategori: menu.kategori || '',
       harga_jual: String(menu.harga_jual ?? 0),
@@ -93,6 +114,13 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
       stok_langsung: String(menu.stok_langsung ?? 0),
     });
     setModalOpen(true);
+  };
+
+  const openRestockModal = (menu: MenuItem) => {
+    setRestockTarget(menu);
+    setTambahStokMenu('');
+    setCatatKasKulakan(false);
+    setHargaKulakanPerPcs(String(menu.hpp ?? 0));
   };
 
   const liveHargaJual = Number(form.harga_jual) || 0;
@@ -106,7 +134,9 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
     const kategori = form.kategori.trim() || 'Umum';
     const hargaJual = Math.max(0, Math.round(Number(form.harga_jual) || 0));
     const hpp = Math.max(0, Math.round(Number(form.hpp) || 0));
-    const stokLangsung = form.is_produk_jadi ? Math.max(0, Number(form.stok_langsung) || 0) : 0;
+    const parsedStok = Number(form.stok_langsung);
+    const stokLangsung =
+      form.is_produk_jadi && Number.isFinite(parsedStok) ? parsedStok : 0;
 
     if (!nama) {
       onNotify('error', 'Nama menu tidak boleh kosong.');
@@ -115,20 +145,57 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
 
     setSaving(true);
     try {
-      const payload = {
-        id: form.id ?? crypto.randomUUID(),
-        user_id: userId,
-        nama,
-        kategori,
-        harga_jual: hargaJual,
-        hpp,
-        is_produk_jadi: form.is_produk_jadi,
-        stok_langsung: stokLangsung,
-        updated_at: new Date().toISOString(),
-      };
+      const existingMenu = form.id ? menus.find((m) => m.id === form.id) : undefined;
+      const cloudId = form.cloud_id || existingMenu?.cloud_id || generateCloudId();
+      const targetId = form.id ?? cloudId;
 
-      const { error } = await supabase.from('menus').upsert(payload, { onConflict: 'id' });
-      if (error) throw error;
+      if (
+        form.id &&
+        existingMenu &&
+        form.is_produk_jadi &&
+        existingMenu.is_produk_jadi &&
+        stokLangsung !== Number(existingMenu.stok_langsung ?? 0)
+      ) {
+        const delta = stokLangsung - Number(existingMenu.stok_langsung ?? 0);
+        const { error: updateErr } = await supabase
+          .from('menus')
+          .update({
+            cloud_id: cloudId,
+            nama,
+            kategori,
+            harga_jual: hargaJual,
+            hpp,
+            is_produk_jadi: form.is_produk_jadi,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', form.id)
+          .eq('user_id', userId);
+        if (updateErr) throw updateErr;
+
+        await sesuaikanStokMenu({
+          userId,
+          menuId: form.id,
+          delta,
+          cloudId: generateCloudId(),
+          keterangan: `Penyesuaian stok menu "${nama}" dari Web Backoffice`,
+        });
+      } else {
+        const payload = {
+          id: targetId,
+          cloud_id: cloudId,
+          user_id: userId,
+          nama,
+          kategori,
+          harga_jual: hargaJual,
+          hpp,
+          is_produk_jadi: form.is_produk_jadi,
+          stok_langsung: stokLangsung,
+          updated_at: new Date().toISOString(),
+        };
+
+        const { error } = await supabase.from('menus').upsert(payload, { onConflict: 'id' });
+        if (error) throw error;
+      }
 
       await onRefresh();
       setModalOpen(false);
@@ -141,6 +208,63 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
       onNotify('error', msg);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSaveRestockMenu = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!restockTarget) return;
+
+    const qty = Math.max(0, Number(tambahStokMenu) || 0);
+    if (qty <= 0) {
+      onNotify('error', 'Jumlah tambahan stok harus lebih dari 0.');
+      return;
+    }
+
+    setSavingRestock(true);
+    try {
+      const actionCloudId = generateCloudId();
+      await sesuaikanStokMenu({
+        userId,
+        menuId: restockTarget.id,
+        delta: qty,
+        cloudId: actionCloudId,
+        keterangan: `Restock kulakan produk jadi "${restockTarget.nama}" dari Web Backoffice`,
+      });
+
+      if (catatKasKulakan) {
+        const unitCost = Math.max(0, Number(hargaKulakanPerPcs) || 0);
+        const totalExpense = Math.round(qty * unitCost);
+        if (totalExpense > 0) {
+          try {
+            await catatPengeluaranKas({
+              userId,
+              kategori: 'Kulakan Produk Jadi',
+              keterangan: `Kulakan ${restockTarget.nama} (+${formatNumber(qty)} pcs)`,
+              jumlah: totalExpense,
+              cloudId: generateCloudId(),
+            });
+          } catch (kasErr: unknown) {
+            const kasMsg =
+              kasErr instanceof Error
+                ? kasErr.message
+                : 'Gagal mencatat pengeluaran kas kulakan.';
+            onNotify('info', `Stok menu bertambah, namun catatan kas belum tersimpan: ${kasMsg}`);
+          }
+        }
+      }
+
+      await onRefresh();
+      onNotify(
+        'success',
+        `Stok "${restockTarget.nama}" berhasil ditambah +${formatNumber(qty)} pcs secara atomik.`
+      );
+      setRestockTarget(null);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal menambah stok produk jadi.';
+      onNotify('error', msg);
+    } finally {
+      setSavingRestock(false);
     }
   };
 
@@ -188,6 +312,27 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
           Tambah Menu Baru
         </button>
       </div>
+
+      {/* Negative Stock Warning Card */}
+      {negativeStockMenus.length > 0 && (
+        <div
+          role="alert"
+          className="bg-red-50 border border-red-300 rounded-2xl p-4 sm:p-5 text-red-900 space-y-2"
+        >
+          <div className="flex items-center gap-2 text-sm font-bold text-red-800">
+            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+            <span>Peringatan Selisih Stok Offline</span>
+          </div>
+          <ul className="space-y-1.5 text-sm text-red-800">
+            {negativeStockMenus.map((menu) => (
+              <li key={menu.id} className="leading-relaxed">
+                Peringatan Selisih Offline: Stok <span className="font-semibold">{menu.nama}</span> minus (
+                <span className="font-mono font-bold">{formatNumber(menu.stok_langsung)}</span>). Harap cek fisik barang atau sesuaikan stok.
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {/* Filters Bar */}
       <div className="bg-white border border-[#DCE7F0] rounded-2xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
@@ -336,6 +481,17 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
                       </td>
                       <td className="py-3.5 px-5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
+                          {menu.is_produk_jadi && (
+                            <button
+                              type="button"
+                              onClick={() => openRestockModal(menu)}
+                              title="Tambah stok kulakan secara atomik"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-lg transition-colors"
+                            >
+                              <ArrowUpCircle className="w-3.5 h-3.5" />
+                              Restock
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => openEditModal(menu)}
@@ -515,7 +671,6 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
                       <input
                         id="menu-stok"
                         type="number"
-                        min="0"
                         step="any"
                         required
                         value={form.stok_langsung}
@@ -546,6 +701,113 @@ export function MenuPage({ userId, menus, loading, onRefresh, onNotify }: MenuPa
                 >
                   {saving && <Loader2 className="w-4 h-4 animate-spin" />}
                   {form.id ? 'Simpan Perubahan' : 'Simpan Menu'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Restock Produk Jadi Modal */}
+      {restockTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="restock-menu-modal-title"
+        >
+          <div className="w-full max-w-md bg-white border border-[#DCE7F0] rounded-2xl shadow-xl overflow-hidden">
+            <div className="flex items-start justify-between gap-4 px-6 py-4 border-b border-[#E6EEF5]">
+              <div>
+                <h2 id="restock-menu-modal-title" className="text-lg font-bold text-[#0F172A]">
+                  Restock Produk Jadi
+                </h2>
+                <p className="text-xs text-[#475569] mt-0.5">{restockTarget.nama}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRestockTarget(null)}
+                disabled={savingRestock}
+                aria-label="Tutup form restock produk jadi"
+                className="p-1.5 rounded-lg text-[#64748B] hover:text-[#0F172A] hover:bg-[#F4F8FB] transition-colors"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveRestockMenu}>
+              <div className="p-6 space-y-4">
+                <div className="p-3.5 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] flex items-center justify-between text-xs">
+                  <span className="text-[#64748B]">Stok Terakhir di Server</span>
+                  <span className="font-mono font-semibold text-[#0F172A] text-sm">
+                    {formatNumber(restockTarget.stok_langsung)} pcs
+                  </span>
+                </div>
+
+                <div>
+                  <label htmlFor="restock-menu-qty" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                    Tambah Stok Kulakan (Pcs)
+                  </label>
+                  <input
+                    id="restock-menu-qty"
+                    type="number"
+                    min="1"
+                    step="any"
+                    required
+                    value={tambahStokMenu}
+                    onChange={(e) => setTambahStokMenu(e.target.value)}
+                    placeholder="Contoh: 24"
+                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                  />
+                </div>
+
+                <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={catatKasKulakan}
+                    onChange={(e) => setCatatKasKulakan(e.target.checked)}
+                    className="mt-0.5 rounded border-[#CBD9E6] text-[#00A2E8] focus:ring-[#00A2E8]"
+                  />
+                  <span className="text-xs text-[#475569] leading-relaxed">
+                    Catat juga sebagai <span className="font-semibold text-[#0F172A]">Pengeluaran Kas Kulakan</span> (otomatis menyertakan <code className="font-mono">cloud_id</code>).
+                  </span>
+                </label>
+
+                {catatKasKulakan && (
+                  <div>
+                    <label htmlFor="restock-menu-cost" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                      Harga Beli per Pcs (Rp)
+                    </label>
+                    <input
+                      id="restock-menu-cost"
+                      type="number"
+                      min="0"
+                      step="1"
+                      required
+                      value={hargaKulakanPerPcs}
+                      onChange={(e) => setHargaKulakanPerPcs(e.target.value)}
+                      className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="px-6 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5] flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setRestockTarget(null)}
+                  disabled={savingRestock}
+                  className="px-4 py-2 text-sm font-medium text-[#0F172A] bg-white border border-[#CBD9E6] rounded-xl hover:bg-[#F4F8FB] transition-colors"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingRestock}
+                  className="inline-flex items-center gap-2 px-5 py-2 text-sm font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-xl transition-colors disabled:opacity-60"
+                >
+                  {savingRestock && <Loader2 className="w-4 h-4 animate-spin" />}
+                  Simpan Restock
                 </button>
               </div>
             </form>

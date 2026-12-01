@@ -1,6 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type FormEvent } from 'react';
 import {
+  AlertTriangle,
+  Clock,
   Download,
+  Loader2,
+  PlusCircle,
   Receipt,
   Search,
   X,
@@ -8,12 +12,22 @@ import {
   Wallet,
   ShoppingBag,
   Layers,
+  UserCheck,
 } from 'lucide-react';
-import type { Transaksi } from '../lib/supabase';
+import {
+  catatPengeluaranKas,
+  generateCloudId,
+  type BahanBaku,
+  type HoldOrder,
+  type MenuItem,
+  type ShiftKasir,
+  type Transaksi,
+} from '../lib/supabase';
 import {
   downloadCsv,
   formatDateKey,
   formatDateTime,
+  formatNumber,
   formatRupiah,
   normalizeTimestamp,
   parseTransaksiItems,
@@ -23,8 +37,14 @@ import { SalesChart, type DailySalesPoint } from './SalesChart';
 type TimeRange = 'today' | '7d' | 'month' | 'all';
 
 interface DashboardPageProps {
+  userId?: string;
   transaksi: Transaksi[];
+  bahanBaku?: BahanBaku[];
+  menus?: MenuItem[];
+  shiftKasir?: ShiftKasir[];
+  holdOrders?: HoldOrder[];
   loading: boolean;
+  onRefresh?: () => Promise<void>;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
@@ -35,11 +55,36 @@ const TIME_RANGES: { id: TimeRange; label: string }[] = [
   { id: 'all', label: 'Semua Waktu' },
 ];
 
-export function DashboardPage({ transaksi, loading, onNotify }: DashboardPageProps) {
+const EXPENSE_CATEGORIES = [
+  'Kulakan Bahan Baku',
+  'Operasional Kedai',
+  'Listrik & Air',
+  'Gaji & Bonus',
+  'Lainnya',
+];
+
+export function DashboardPage({
+  userId,
+  transaksi,
+  bahanBaku = [],
+  menus = [],
+  shiftKasir = [],
+  holdOrders = [],
+  loading,
+  onRefresh,
+  onNotify,
+}: DashboardPageProps) {
   const [range, setRange] = useState<TimeRange>('7d');
   const [searchQuery, setSearchQuery] = useState('');
   const [paymentFilter, setPaymentFilter] = useState<string>('ALL');
   const [selectedReceipt, setSelectedReceipt] = useState<Transaksi | null>(null);
+
+  // Cash Expense Modal
+  const [expenseOpen, setExpenseOpen] = useState(false);
+  const [expenseKategori, setExpenseKategori] = useState('Operasional Kedai');
+  const [expenseKeterangan, setExpenseKeterangan] = useState('');
+  const [expenseJumlah, setExpenseJumlah] = useState('');
+  const [savingExpense, setSavingExpense] = useState(false);
 
   const rangeFiltered = useMemo(() => {
     const now = new Date();
@@ -96,6 +141,40 @@ export function DashboardPage({ transaksi, loading, onNotify }: DashboardPagePro
     };
   }, [rangeFiltered]);
 
+  const activeShifts = useMemo(() => {
+    return shiftKasir.filter((s) => {
+      const st = (s.status || '').toLowerCase();
+      if (st === 'closed' || st === 'tutup' || st === 'selesai') return false;
+      if (st === 'open' || st === 'buka' || st === 'aktif') return true;
+      return !s.waktu_tutup;
+    });
+  }, [shiftKasir]);
+
+  const activeHoldOrders = useMemo(() => {
+    return holdOrders.filter((h) => {
+      const st = (h.status || '').toLowerCase();
+      return st !== 'completed' && st !== 'cancelled' && st !== 'selesai' && st !== 'batal';
+    });
+  }, [holdOrders]);
+
+  const negativeStockItems = useMemo(() => {
+    const bahanNeg = bahanBaku
+      .filter((item) => Number(item.stok ?? 0) < 0)
+      .map((item) => ({
+        key: `bahan-${item.id}`,
+        nama: item.nama,
+        stok: Number(item.stok ?? 0),
+      }));
+    const menuNeg = menus
+      .filter((m) => m.is_produk_jadi && Number(m.stok_langsung ?? 0) < 0)
+      .map((m) => ({
+        key: `menu-${m.id}`,
+        nama: m.nama,
+        stok: Number(m.stok_langsung ?? 0),
+      }));
+    return [...bahanNeg, ...menuNeg];
+  }, [bahanBaku, menus]);
+
   const dailySeries = useMemo<DailySalesPoint[]>(() => {
     const map = new Map<string, DailySalesPoint>();
     for (const t of rangeFiltered) {
@@ -147,6 +226,46 @@ export function DashboardPage({ transaksi, loading, onNotify }: DashboardPagePro
     onNotify('success', `Berhasil mengekspor ${tableRows.length} transaksi ke CSV.`);
   };
 
+  const handleSaveExpense = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!userId) return;
+
+    const jumlah = Math.max(0, Math.round(Number(expenseJumlah) || 0));
+    const ket = expenseKeterangan.trim();
+
+    if (!ket) {
+      onNotify('error', 'Keterangan pengeluaran tidak boleh kosong.');
+      return;
+    }
+    if (jumlah <= 0) {
+      onNotify('error', 'Nominal pengeluaran harus lebih dari 0.');
+      return;
+    }
+
+    setSavingExpense(true);
+    try {
+      await catatPengeluaranKas({
+        userId,
+        kategori: expenseKategori,
+        keterangan: ket,
+        jumlah,
+        cloudId: generateCloudId(),
+        shiftId: activeShifts[0]?.id ?? null,
+      });
+
+      if (onRefresh) await onRefresh();
+      onNotify('success', `Pengeluaran kas "${ket}" (${formatRupiah(jumlah)}) berhasil dicatat.`);
+      setExpenseKeterangan('');
+      setExpenseJumlah('');
+      setExpenseOpen(false);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal mencatat pengeluaran kas.';
+      onNotify('error', msg);
+    } finally {
+      setSavingExpense(false);
+    }
+  };
+
   const parsedReceipt = useMemo(() => {
     if (!selectedReceipt) return null;
     return parseTransaksiItems(selectedReceipt.items_json);
@@ -165,27 +284,61 @@ export function DashboardPage({ transaksi, loading, onNotify }: DashboardPagePro
           </p>
         </div>
 
-        <div
-          className="inline-flex flex-wrap items-center gap-1 p-1 bg-white border border-[#DCE7F0] rounded-xl self-start md:self-auto"
-          role="group"
-          aria-label="Filter rentang waktu"
-        >
-          {TIME_RANGES.map((item) => (
+        <div className="flex flex-wrap items-center gap-2.5 self-start md:self-auto">
+          {userId && (
             <button
-              key={item.id}
               type="button"
-              onClick={() => setRange(item.id)}
-              className={`px-3.5 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
-                range === item.id
-                  ? 'bg-[#00A2E8] text-white'
-                  : 'text-[#475569] hover:text-[#0F172A] hover:bg-[#F4F8FB]'
-              }`}
+              onClick={() => setExpenseOpen(true)}
+              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-semibold text-[#0077AD] bg-white hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap shrink-0"
             >
-              {item.label}
+              <PlusCircle className="w-4 h-4 text-[#00A2E8]" />
+              Catat Pengeluaran Kas
             </button>
-          ))}
+          )}
+
+          <div
+            className="inline-flex flex-wrap items-center gap-1 p-1 bg-white border border-[#DCE7F0] rounded-xl"
+            role="group"
+            aria-label="Filter rentang waktu"
+          >
+            {TIME_RANGES.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setRange(item.id)}
+                className={`px-3.5 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                  range === item.id
+                    ? 'bg-[#00A2E8] text-white'
+                    : 'text-[#475569] hover:text-[#0F172A] hover:bg-[#F4F8FB]'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
+
+      {/* Negative Stock Offline Warning Card */}
+      {negativeStockItems.length > 0 && (
+        <div
+          role="alert"
+          className="bg-red-50 border border-red-300 rounded-2xl p-4 sm:p-5 text-red-900 space-y-2"
+        >
+          <div className="flex items-center gap-2 text-sm font-bold text-red-800">
+            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+            <span>Peringatan Selisih Stok Offline</span>
+          </div>
+          <ul className="space-y-1.5 text-sm text-red-800">
+            {negativeStockItems.map((item) => (
+              <li key={item.key} className="leading-relaxed">
+                Peringatan Selisih Offline: Stok <span className="font-semibold">{item.nama}</span> minus (
+                <span className="font-mono font-bold">{formatNumber(item.stok)}</span>). Harap cek fisik barang atau sesuaikan stok.
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {/* 4 KPI Metric Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
@@ -261,6 +414,66 @@ export function DashboardPage({ transaksi, loading, onNotify }: DashboardPagePro
           </p>
         </div>
       </div>
+
+      {/* Multi-Device Active Shifts & Hold Orders Strip */}
+      {(shiftKasir.length > 0 || holdOrders.length > 0) && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="bg-white border border-[#DCE7F0] rounded-2xl p-5 flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 text-xs font-medium text-[#475569]">
+                <UserCheck className="w-4 h-4 text-[#00A2E8]" />
+                <span>Shift Kasir Aktif</span>
+              </div>
+              <p className="mt-1.5 text-xl font-bold text-[#0F172A] font-mono tabular-nums">
+                {activeShifts.length} perangkat
+              </p>
+              <p className="mt-1 text-xs text-[#64748B] truncate">
+                {activeShifts.length > 0
+                  ? activeShifts.map((s) => s.nama_kasir || 'Kasir').join(', ')
+                  : `${shiftKasir.length} riwayat shift tersinkron`}
+              </p>
+            </div>
+            {activeShifts[0]?.modal_awal !== undefined && activeShifts[0]?.modal_awal !== null && (
+              <div className="text-right shrink-0">
+                <span className="text-[11px] text-[#64748B] block">Modal Awal Shift</span>
+                <span className="text-sm font-mono font-semibold text-[#0077AD]">
+                  {formatRupiah(activeShifts[0].modal_awal)}
+                </span>
+              </div>
+            )}
+          </div>
+
+          <div className="bg-white border border-[#DCE7F0] rounded-2xl p-5 flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 text-xs font-medium text-[#475569]">
+                <Clock className="w-4 h-4 text-amber-600" />
+                <span>Pesanan Tertahan (Hold Orders)</span>
+              </div>
+              <p className="mt-1.5 text-xl font-bold text-[#0F172A] font-mono tabular-nums">
+                {activeHoldOrders.length} pesanan
+              </p>
+              <p className="mt-1 text-xs text-[#64748B] truncate">
+                {activeHoldOrders.length > 0
+                  ? activeHoldOrders
+                      .slice(0, 3)
+                      .map((h) => h.nama_pelanggan || h.meja || 'Meja')
+                      .join(', ')
+                  : 'Tidak ada tagihan tertunda di kasir'}
+              </p>
+            </div>
+            {activeHoldOrders.length > 0 && (
+              <div className="text-right shrink-0">
+                <span className="text-[11px] text-[#64748B] block">Total Tertahan</span>
+                <span className="text-sm font-mono font-semibold text-[#0F172A]">
+                  {formatRupiah(
+                    activeHoldOrders.reduce((acc, h) => acc + Number(h.total ?? 0), 0)
+                  )}
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Daily Sales Chart */}
       <section className="bg-white border border-[#DCE7F0] rounded-2xl p-5 sm:p-6">
@@ -423,6 +636,111 @@ export function DashboardPage({ transaksi, loading, onNotify }: DashboardPagePro
           </table>
         </div>
       </section>
+
+      {/* Cash Expense Modal */}
+      {expenseOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="expense-modal-title"
+        >
+          <div className="w-full max-w-md bg-white border border-[#DCE7F0] rounded-2xl shadow-xl overflow-hidden">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-[#E6EEF5]">
+              <div>
+                <h2 id="expense-modal-title" className="text-lg font-bold text-[#0F172A]">
+                  Catat Pengeluaran Kas
+                </h2>
+                <p className="text-xs text-[#64748B] mt-0.5">
+                  Tersinkron otomatis dengan ID unik (<code className="font-mono">cloud_id</code>)
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setExpenseOpen(false)}
+                disabled={savingExpense}
+                aria-label="Tutup form pengeluaran"
+                className="p-1.5 rounded-lg text-[#64748B] hover:text-[#0F172A] hover:bg-[#F4F8FB] transition-colors"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveExpense}>
+              <div className="p-6 space-y-4">
+                <div>
+                  <label htmlFor="exp-kategori" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                    Kategori Pengeluaran
+                  </label>
+                  <select
+                    id="exp-kategori"
+                    value={expenseKategori}
+                    onChange={(e) => setExpenseKategori(e.target.value)}
+                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                  >
+                    {EXPENSE_CATEGORIES.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="exp-keterangan" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                    Keterangan
+                  </label>
+                  <input
+                    id="exp-keterangan"
+                    type="text"
+                    required
+                    value={expenseKeterangan}
+                    onChange={(e) => setExpenseKeterangan(e.target.value)}
+                    placeholder="Contoh: Beli es batu kristal & cup 16oz"
+                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="exp-jumlah" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                    Nominal (Rp)
+                  </label>
+                  <input
+                    id="exp-jumlah"
+                    type="number"
+                    min="100"
+                    step="100"
+                    required
+                    value={expenseJumlah}
+                    onChange={(e) => setExpenseJumlah(e.target.value)}
+                    placeholder="50000"
+                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                  />
+                </div>
+              </div>
+
+              <div className="px-6 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5] flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setExpenseOpen(false)}
+                  disabled={savingExpense}
+                  className="px-4 py-2 text-sm font-medium text-[#0F172A] bg-white border border-[#CBD9E6] rounded-xl hover:bg-[#F4F8FB] transition-colors"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingExpense}
+                  className="inline-flex items-center gap-2 px-5 py-2 text-sm font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-xl transition-colors disabled:opacity-60"
+                >
+                  {savingExpense && <Loader2 className="w-4 h-4 animate-spin" />}
+                  Simpan Pengeluaran
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Receipt Detail Modal */}
       {selectedReceipt && (

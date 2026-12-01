@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowUpCircle,
   Edit3,
+  History,
   Loader2,
   Package,
   Plus,
@@ -10,13 +11,29 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { supabase, type BahanBaku } from '../lib/supabase';
-import { formatNumber, formatRupiah, getLowStockThreshold, isLowStock } from '../utils/format';
+import {
+  catatPengeluaranKas,
+  generateCloudId,
+  sesuaikanStokBahan,
+  supabase,
+  type BahanBaku,
+  type LogStok,
+  type MenuItem,
+} from '../lib/supabase';
+import {
+  formatDateTime,
+  formatNumber,
+  formatRupiah,
+  getLowStockThreshold,
+  isLowStock,
+} from '../utils/format';
 import { ConfirmModal } from './ConfirmModal';
 
 interface InventoryPageProps {
   userId: string;
   bahanBaku: BahanBaku[];
+  menus?: MenuItem[];
+  logStok?: LogStok[];
   loading: boolean;
   onRefresh: () => Promise<void>;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
@@ -26,6 +43,7 @@ const UNIT_SUGGESTIONS = ['gram', 'ml', 'kg', 'liter', 'pcs', 'pack', 'botol', '
 
 interface BahanFormState {
   id: string | null;
+  cloud_id: string | null;
   nama: string;
   satuan: string;
   stok: string;
@@ -34,6 +52,7 @@ interface BahanFormState {
 
 const EMPTY_BAHAN: BahanFormState = {
   id: null,
+  cloud_id: null,
   nama: '',
   satuan: 'gram',
   stok: '',
@@ -43,6 +62,8 @@ const EMPTY_BAHAN: BahanFormState = {
 export function InventoryPage({
   userId,
   bahanBaku,
+  menus = [],
+  logStok = [],
   loading,
   onRefresh,
   onNotify,
@@ -59,6 +80,7 @@ export function InventoryPage({
   const [restockTarget, setRestockTarget] = useState<BahanBaku | null>(null);
   const [tambahStok, setTambahStok] = useState('');
   const [hargaBeliBaru, setHargaBeliBaru] = useState('');
+  const [catatKasKulakan, setCatatKasKulakan] = useState(false);
   const [savingRestock, setSavingRestock] = useState(false);
 
   // Delete confirmation
@@ -91,6 +113,26 @@ export function InventoryPage({
     });
   }, [bahanBaku, searchQuery, stockFilter]);
 
+  const recentLogs = useMemo(() => logStok.slice(0, 8), [logStok]);
+
+  const negativeStockItems = useMemo(() => {
+    const bahanNeg = bahanBaku
+      .filter((item) => Number(item.stok ?? 0) < 0)
+      .map((item) => ({
+        key: `bahan-${item.id}`,
+        nama: item.nama,
+        stok: Number(item.stok ?? 0),
+      }));
+    const menuNeg = menus
+      .filter((m) => m.is_produk_jadi && Number(m.stok_langsung ?? 0) < 0)
+      .map((m) => ({
+        key: `menu-${m.id}`,
+        nama: m.nama,
+        stok: Number(m.stok_langsung ?? 0),
+      }));
+    return [...bahanNeg, ...menuNeg];
+  }, [bahanBaku, menus]);
+
   const openAddModal = () => {
     setForm(EMPTY_BAHAN);
     setFormOpen(true);
@@ -99,6 +141,7 @@ export function InventoryPage({
   const openEditModal = (item: BahanBaku) => {
     setForm({
       id: item.id,
+      cloud_id: item.cloud_id ?? null,
       nama: item.nama || '',
       satuan: item.satuan || 'gram',
       stok: String(item.stok ?? 0),
@@ -111,13 +154,15 @@ export function InventoryPage({
     setRestockTarget(item);
     setTambahStok('');
     setHargaBeliBaru(String(item.harga_modal_satuan ?? 0));
+    setCatatKasKulakan(false);
   };
 
   const handleSaveBahan = async (e: FormEvent) => {
     e.preventDefault();
     const nama = form.nama.trim();
     const satuan = form.satuan.trim() || 'pcs';
-    const stok = Math.max(0, Number(form.stok) || 0);
+    const parsedStok = Number(form.stok);
+    const stok = Number.isFinite(parsedStok) ? parsedStok : 0;
     const hargaModal = Math.max(0, Math.round(Number(form.harga_modal_satuan) || 0));
 
     if (!nama) {
@@ -127,18 +172,48 @@ export function InventoryPage({
 
     setSavingForm(true);
     try {
-      const payload = {
-        id: form.id ?? crypto.randomUUID(),
-        user_id: userId,
-        nama,
-        satuan,
-        stok,
-        harga_modal_satuan: hargaModal,
-        updated_at: new Date().toISOString(),
-      };
+      const existingItem = form.id ? bahanBaku.find((b) => b.id === form.id) : undefined;
+      const cloudId = form.cloud_id || existingItem?.cloud_id || generateCloudId();
+      const targetId = form.id ?? cloudId;
 
-      const { error } = await supabase.from('bahan_baku').upsert(payload, { onConflict: 'id' });
-      if (error) throw error;
+      if (form.id && existingItem && stok !== Number(existingItem.stok ?? 0)) {
+        const delta = stok - Number(existingItem.stok ?? 0);
+        const { error: updateErr } = await supabase
+          .from('bahan_baku')
+          .update({
+            cloud_id: cloudId,
+            nama,
+            satuan,
+            harga_modal_satuan: hargaModal,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', form.id)
+          .eq('user_id', userId);
+        if (updateErr) throw updateErr;
+
+        await sesuaikanStokBahan({
+          userId,
+          bahanId: form.id,
+          delta,
+          hargaModalBaru: hargaModal,
+          cloudId: generateCloudId(),
+          keterangan: `Penyesuaian stok "${nama}" dari Web Backoffice`,
+        });
+      } else {
+        const payload = {
+          id: targetId,
+          cloud_id: cloudId,
+          user_id: userId,
+          nama,
+          satuan,
+          stok,
+          harga_modal_satuan: hargaModal,
+          updated_at: new Date().toISOString(),
+        };
+
+        const { error } = await supabase.from('bahan_baku').upsert(payload, { onConflict: 'id' });
+        if (error) throw error;
+      }
 
       await onRefresh();
       setFormOpen(false);
@@ -158,18 +233,19 @@ export function InventoryPage({
 
   const restockPreview = useMemo(() => {
     if (!restockTarget) return null;
-    const oldStock = Math.max(0, Number(restockTarget.stok ?? 0));
+    const oldStock = Number(restockTarget.stok ?? 0);
     const oldCost = Math.max(0, Number(restockTarget.harga_modal_satuan ?? 0));
     const addedStock = Math.max(0, Number(tambahStok) || 0);
     const newUnitCost = Math.max(0, Number(hargaBeliBaru) || 0);
 
     const nextStock = oldStock + addedStock;
     const avgCost =
-      nextStock > 0
+      oldStock > 0 && nextStock > 0
         ? Math.round((oldStock * oldCost + addedStock * newUnitCost) / nextStock)
         : Math.round(newUnitCost);
+    const totalKulakan = Math.round(addedStock * newUnitCost);
 
-    return { oldStock, oldCost, addedStock, nextStock, avgCost };
+    return { oldStock, oldCost, addedStock, nextStock, avgCost, totalKulakan };
   }, [restockTarget, tambahStok, hargaBeliBaru]);
 
   const handleSaveRestock = async (e: FormEvent) => {
@@ -183,22 +259,38 @@ export function InventoryPage({
 
     setSavingRestock(true);
     try {
-      const { error } = await supabase
-        .from('bahan_baku')
-        .update({
-          stok: restockPreview.nextStock,
-          harga_modal_satuan: restockPreview.avgCost,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', restockTarget.id)
-        .eq('user_id', userId);
+      const restockCloudId = generateCloudId();
+      await sesuaikanStokBahan({
+        userId,
+        bahanId: restockTarget.id,
+        delta: restockPreview.addedStock,
+        hargaModalBaru: restockPreview.avgCost,
+        cloudId: restockCloudId,
+        keterangan: `Restock kulakan "${restockTarget.nama}" dari Web Backoffice`,
+      });
 
-      if (error) throw error;
+      if (catatKasKulakan && restockPreview.totalKulakan > 0) {
+        try {
+          await catatPengeluaranKas({
+            userId,
+            kategori: 'Kulakan Bahan Baku',
+            keterangan: `Kulakan ${restockTarget.nama} (+${formatNumber(restockPreview.addedStock)} ${restockTarget.satuan})`,
+            jumlah: restockPreview.totalKulakan,
+            cloudId: generateCloudId(),
+          });
+        } catch (kasErr: unknown) {
+          const kasMsg =
+            kasErr instanceof Error
+              ? kasErr.message
+              : 'Gagal mencatat pengeluaran kas kulakan.';
+          onNotify('info', `Stok bertambah, namun catatan pengeluaran kas gagal: ${kasMsg}`);
+        }
+      }
 
       await onRefresh();
       onNotify(
         'success',
-        `Stok "${restockTarget.nama}" bertambah menjadi ${formatNumber(restockPreview.nextStock)} ${restockTarget.satuan}.`
+        `Stok "${restockTarget.nama}" bertambah +${formatNumber(restockPreview.addedStock)} ${restockTarget.satuan} secara atomik.`
       );
       setRestockTarget(null);
     } catch (err: unknown) {
@@ -253,6 +345,27 @@ export function InventoryPage({
           Tambah Bahan Baku
         </button>
       </div>
+
+      {/* Negative Stock Offline Warning Card */}
+      {negativeStockItems.length > 0 && (
+        <div
+          role="alert"
+          className="bg-red-50 border border-red-300 rounded-2xl p-4 sm:p-5 text-red-900 space-y-2"
+        >
+          <div className="flex items-center gap-2 text-sm font-bold text-red-800">
+            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+            <span>Peringatan Selisih Stok Offline</span>
+          </div>
+          <ul className="space-y-1.5 text-sm text-red-800">
+            {negativeStockItems.map((item) => (
+              <li key={item.key} className="leading-relaxed">
+                Peringatan Selisih Offline: Stok <span className="font-semibold">{item.nama}</span> minus (
+                <span className="font-mono font-bold">{formatNumber(item.stok)}</span>). Harap cek fisik barang atau sesuaikan stok.
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {/* Summary Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -386,10 +499,14 @@ export function InventoryPage({
                           {low && (
                             <span
                               title={`Batas aman: > ${formatNumber(threshold)} ${item.satuan}`}
-                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-50 border border-red-200 text-red-700 text-xs font-semibold"
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-xs font-semibold ${
+                                stok < 0
+                                  ? 'bg-red-600 border-red-600 text-white'
+                                  : 'bg-red-50 border-red-200 text-red-700'
+                              }`}
                             >
                               <AlertTriangle className="w-3 h-3" />
-                              Stok Menipis
+                              {stok < 0 ? 'Stok Minus' : 'Stok Menipis'}
                             </span>
                           )}
                         </div>
@@ -438,6 +555,62 @@ export function InventoryPage({
           </table>
         </div>
       </div>
+
+      {/* Real-time Stock Movement Log */}
+      {recentLogs.length > 0 && (
+        <section className="bg-white border border-[#DCE7F0] rounded-2xl overflow-hidden">
+          <div className="px-5 py-4 border-b border-[#E6EEF5] flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <History className="w-4 h-4 text-[#00A2E8]" />
+              <div>
+                <h2 className="text-sm font-semibold text-[#0F172A]">
+                  Log Pergerakan Stok Real-Time
+                </h2>
+                <p className="text-xs text-[#64748B]">
+                  Catatan otomatis pemakaian resep kasir &amp; kulakan multi-perangkat
+                </p>
+              </div>
+            </div>
+          </div>
+          <div className="divide-y divide-[#EAF1F7]">
+            {recentLogs.map((log) => {
+              const delta = Number(log.perubahan ?? 0);
+              const ts = log.tanggal ?? log.created_at ?? null;
+              return (
+                <div
+                  key={log.id}
+                  className="px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs hover:bg-[#F4F8FB] transition-colors"
+                >
+                  <div className="min-w-0">
+                    <span className="font-semibold text-[#0F172A] text-sm block truncate">
+                      {log.nama_item || 'Penyesuaian Stok'}
+                    </span>
+                    <span className="text-[#64748B] block truncate">
+                      {log.keterangan || log.tipe || 'Perubahan stok'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-4 shrink-0">
+                    <span
+                      className={`font-mono tabular-nums font-bold text-sm ${
+                        delta >= 0 ? 'text-emerald-700' : 'text-red-600'
+                      }`}
+                    >
+                      {delta >= 0 ? `+${formatNumber(delta)}` : formatNumber(delta)}
+                    </span>
+                    {ts && (
+                      <span className="font-mono text-[#64748B]">
+                        {typeof ts === 'number'
+                          ? formatDateTime(ts)
+                          : formatDateTime(Date.parse(String(ts)))}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Add / Edit Bahan Modal */}
       {formOpen && (
@@ -488,7 +661,6 @@ export function InventoryPage({
                     <input
                       id="bahan-stok"
                       type="number"
-                      min="0"
                       step="any"
                       required
                       value={form.stok}
@@ -618,7 +790,7 @@ export function InventoryPage({
                     required
                     value={tambahStok}
                     onChange={(e) => setTambahStok(e.target.value)}
-                    placeholder={`Contoh: 1000`}
+                    placeholder="Contoh: 1000"
                     className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
                   />
                 </div>
@@ -639,9 +811,22 @@ export function InventoryPage({
                   />
                 </div>
 
+                <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={catatKasKulakan}
+                    onChange={(e) => setCatatKasKulakan(e.target.checked)}
+                    className="mt-0.5 rounded border-[#CBD9E6] text-[#00A2E8] focus:ring-[#00A2E8]"
+                  />
+                  <span className="text-xs text-[#475569] leading-relaxed">
+                    Catat sebagai <span className="font-semibold text-[#0F172A]">Pengeluaran Kas Kulakan</span>{' '}
+                    ({formatRupiah(restockPreview.totalKulakan)}) dengan <code className="font-mono">cloud_id</code>.
+                  </span>
+                </label>
+
                 <div className="p-3.5 rounded-xl bg-[#F4F8FB] border border-[#CBD9E6] space-y-1.5 text-sm">
                   <div className="flex items-center justify-between">
-                    <span className="text-[#475569] text-xs">Total Stok Setelah Restock</span>
+                    <span className="text-[#475569] text-xs">Estimasi Stok Setelah Restock</span>
                     <span className="font-mono tabular-nums font-bold text-[#0F172A]">
                       {formatNumber(restockPreview.nextStock)} {restockTarget.satuan}
                     </span>

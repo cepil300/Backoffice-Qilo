@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { Session } from '@supabase/supabase-js';
+import type { RealtimePostgresChangesPayload, Session } from '@supabase/supabase-js';
 import {
   BarChart3,
   Coffee,
@@ -13,11 +13,14 @@ import {
 import {
   supabase,
   type BahanBaku,
+  type HoldOrder,
+  type LogStok,
   type MenuItem,
   type Profile,
+  type ShiftKasir,
   type Transaksi,
 } from './lib/supabase';
-import { isLowStock } from './utils/format';
+import { formatNumber, formatRupiah, isLowStock, normalizeTimestamp } from './utils/format';
 import { AuthView } from './components/AuthView';
 import { DashboardPage } from './components/DashboardPage';
 import { MenuPage } from './components/MenuPage';
@@ -34,6 +37,74 @@ const NAV_ITEMS: { id: NavTab; label: string; shortLabel: string; icon: typeof B
   { id: 'settings', label: 'Pengaturan Toko', shortLabel: 'Toko', icon: Settings },
 ];
 
+type SyncRecord = {
+  id: string;
+  cloud_id?: string | null;
+};
+
+function mergeRealtimeRecord<T extends SyncRecord>(
+  prev: T[],
+  payload: RealtimePostgresChangesPayload<T>,
+  sortFn?: (a: T, b: T) => number
+): T[] {
+  let next = prev;
+
+  if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+    const incoming = payload.new as T | undefined;
+    if (!incoming || !incoming.id) return prev;
+
+    const existingIdx = prev.findIndex(
+      (item) =>
+        item.id === incoming.id ||
+        (Boolean(incoming.cloud_id) && item.cloud_id === incoming.cloud_id)
+    );
+
+    if (existingIdx >= 0) {
+      next = prev.map((item, idx) => (idx === existingIdx ? incoming : item));
+    } else {
+      next = [incoming, ...prev];
+    }
+  } else if (payload.eventType === 'DELETE') {
+    const removed = payload.old as Partial<T> | undefined;
+    if (!removed?.id && !removed?.cloud_id) return prev;
+    next = prev.filter(
+      (item) =>
+        item.id !== removed.id &&
+        (!removed.cloud_id || item.cloud_id !== removed.cloud_id)
+    );
+  }
+
+  return sortFn ? [...next].sort(sortFn) : next;
+}
+
+function getSortableTimeMs(value: unknown): number {
+  if (typeof value === 'number') return normalizeTimestamp(value);
+  if (typeof value === 'string') {
+    const numeric = Number(value);
+    if (Number.isFinite(numeric) && numeric > 0) return normalizeTimestamp(numeric);
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
+const sortTransaksiDesc = (a: Transaksi, b: Transaksi) =>
+  normalizeTimestamp(b.tanggal) - normalizeTimestamp(a.tanggal);
+
+const sortByNamaAsc = <T extends { nama?: string | null }>(a: T, b: T) =>
+  (a.nama || '').localeCompare(b.nama || '', 'id-ID');
+
+const sortLogStokDesc = (a: LogStok, b: LogStok) =>
+  getSortableTimeMs(b.tanggal ?? b.created_at) - getSortableTimeMs(a.tanggal ?? a.created_at);
+
+const sortShiftDesc = (a: ShiftKasir, b: ShiftKasir) =>
+  getSortableTimeMs(b.waktu_buka ?? b.updated_at ?? b.created_at) -
+  getSortableTimeMs(a.waktu_buka ?? a.updated_at ?? a.created_at);
+
+const sortHoldOrderDesc = (a: HoldOrder, b: HoldOrder) =>
+  getSortableTimeMs(b.updated_at ?? b.created_at) -
+  getSortableTimeMs(a.updated_at ?? a.created_at);
+
 export default function App() {
   const [session, setSession] = useState<Session | null>(null);
   const [authChecking, setAuthChecking] = useState(true);
@@ -43,6 +114,9 @@ export default function App() {
   const [menus, setMenus] = useState<MenuItem[]>([]);
   const [bahanBaku, setBahanBaku] = useState<BahanBaku[]>([]);
   const [transaksi, setTransaksi] = useState<Transaksi[]>([]);
+  const [shiftKasir, setShiftKasir] = useState<ShiftKasir[]>([]);
+  const [logStok, setLogStok] = useState<LogStok[]>([]);
+  const [holdOrders, setHoldOrders] = useState<HoldOrder[]>([]);
   const [dataLoading, setDataLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [dataError, setDataError] = useState<string | null>(null);
@@ -89,6 +163,9 @@ export default function App() {
         setMenus([]);
         setBahanBaku([]);
         setTransaksi([]);
+        setShiftKasir([]);
+        setLogStok([]);
+        setHoldOrders([]);
         setActiveTab('dashboard');
       }
     });
@@ -110,7 +187,15 @@ export default function App() {
       setDataError(null);
 
       try {
-        const [profileRes, menusRes, bahanRes, trxRes] = await Promise.all([
+        const [
+          profileRes,
+          menusRes,
+          bahanRes,
+          trxRes,
+          shiftRes,
+          logStokRes,
+          holdRes,
+        ] = await Promise.all([
           supabase.from('profiles').select('*').eq('id', userId).maybeSingle(),
           supabase
             .from('menus')
@@ -127,6 +212,9 @@ export default function App() {
             .select('*')
             .eq('user_id', userId)
             .order('tanggal', { ascending: false }),
+          supabase.from('shift_kasir').select('*').eq('user_id', userId).limit(100),
+          supabase.from('log_stok').select('*').eq('user_id', userId).limit(150),
+          supabase.from('hold_orders').select('*').eq('user_id', userId).limit(100),
         ]);
 
         if (profileRes.error) throw profileRes.error;
@@ -162,9 +250,19 @@ export default function App() {
         }
 
         setProfile(resolvedProfile);
-        setMenus((menusRes.data as MenuItem[]) ?? []);
-        setBahanBaku((bahanRes.data as BahanBaku[]) ?? []);
-        setTransaksi((trxRes.data as Transaksi[]) ?? []);
+        setMenus(((menusRes.data as MenuItem[]) ?? []).sort(sortByNamaAsc));
+        setBahanBaku(((bahanRes.data as BahanBaku[]) ?? []).sort(sortByNamaAsc));
+        setTransaksi(((trxRes.data as Transaksi[]) ?? []).sort(sortTransaksiDesc));
+
+        if (!shiftRes.error && shiftRes.data) {
+          setShiftKasir((shiftRes.data as ShiftKasir[]).sort(sortShiftDesc));
+        }
+        if (!logStokRes.error && logStokRes.data) {
+          setLogStok((logStokRes.data as LogStok[]).sort(sortLogStokDesc));
+        }
+        if (!holdRes.error && holdRes.data) {
+          setHoldOrders((holdRes.data as HoldOrder[]).sort(sortHoldOrderDesc));
+        }
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Gagal memuat data dari Supabase.';
         setDataError(msg);
@@ -177,39 +275,97 @@ export default function App() {
     [userId, session?.user, notify]
   );
 
-  // Initial fetch + Supabase Realtime subscriptions
+  // Initial fetch + Multi-Device Supabase Realtime subscriptions
   useEffect(() => {
     if (!userId) return;
     fetchAllData(false);
 
     const channel = supabase
-      .channel(`qilo-backoffice-${userId}`)
+      .channel('qilo-backoffice-realtime')
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'transaksi', filter: `user_id=eq.${userId}` },
-        () => {
-          fetchAllData(true);
+        (payload) => {
+          const typedPayload = payload as RealtimePostgresChangesPayload<Transaksi>;
+          setTransaksi((prev) => mergeRealtimeRecord(prev, typedPayload, sortTransaksiDesc));
+          if (typedPayload.eventType === 'INSERT' && typedPayload.new) {
+            const trx = typedPayload.new;
+            notify(
+              'info',
+              `Transaksi baru masuk: ${trx.nomor_struk || trx.id} (${formatRupiah(trx.total_bayar)})`
+            );
+          }
         }
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'menus', filter: `user_id=eq.${userId}` },
-        () => {
-          fetchAllData(true);
+        (payload) => {
+          const typedPayload = payload as RealtimePostgresChangesPayload<MenuItem>;
+          setMenus((prev) => mergeRealtimeRecord(prev, typedPayload, sortByNamaAsc));
+          if (
+            (typedPayload.eventType === 'INSERT' || typedPayload.eventType === 'UPDATE') &&
+            typedPayload.new?.is_produk_jadi &&
+            Number(typedPayload.new.stok_langsung ?? 0) < 0
+          ) {
+            notify(
+              'error',
+              `Peringatan Selisih Offline: Stok ${typedPayload.new.nama} minus (${formatNumber(typedPayload.new.stok_langsung)}). Harap cek fisik barang atau sesuaikan stok.`
+            );
+          }
         }
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'bahan_baku', filter: `user_id=eq.${userId}` },
-        () => {
-          fetchAllData(true);
+        (payload) => {
+          const typedPayload = payload as RealtimePostgresChangesPayload<BahanBaku>;
+          setBahanBaku((prev) => mergeRealtimeRecord(prev, typedPayload, sortByNamaAsc));
+          if (
+            (typedPayload.eventType === 'INSERT' || typedPayload.eventType === 'UPDATE') &&
+            typedPayload.new &&
+            Number(typedPayload.new.stok ?? 0) < 0
+          ) {
+            notify(
+              'error',
+              `Peringatan Selisih Offline: Stok ${typedPayload.new.nama} minus (${formatNumber(typedPayload.new.stok)}). Harap cek fisik barang atau sesuaikan stok.`
+            );
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'shift_kasir', filter: `user_id=eq.${userId}` },
+        (payload) => {
+          const typedPayload = payload as RealtimePostgresChangesPayload<ShiftKasir>;
+          setShiftKasir((prev) => mergeRealtimeRecord(prev, typedPayload, sortShiftDesc));
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'log_stok', filter: `user_id=eq.${userId}` },
+        (payload) => {
+          const typedPayload = payload as RealtimePostgresChangesPayload<LogStok>;
+          setLogStok((prev) =>
+            mergeRealtimeRecord(prev, typedPayload, sortLogStokDesc).slice(0, 150)
+          );
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'hold_orders', filter: `user_id=eq.${userId}` },
+        (payload) => {
+          const typedPayload = payload as RealtimePostgresChangesPayload<HoldOrder>;
+          setHoldOrders((prev) => mergeRealtimeRecord(prev, typedPayload, sortHoldOrderDesc));
         }
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'profiles', filter: `id=eq.${userId}` },
-        () => {
-          fetchAllData(true);
+        (payload) => {
+          if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+            setProfile((payload.new as Profile) ?? null);
+          }
         }
       )
       .subscribe();
@@ -217,7 +373,7 @@ export default function App() {
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [userId, fetchAllData]);
+  }, [userId, fetchAllData, notify]);
 
   const handleLogout = async () => {
     try {
@@ -403,7 +559,17 @@ export default function App() {
           )}
 
           {activeTab === 'dashboard' && (
-            <DashboardPage transaksi={transaksi} loading={dataLoading} onNotify={notify} />
+            <DashboardPage
+              userId={userId}
+              transaksi={transaksi}
+              bahanBaku={bahanBaku}
+              menus={menus}
+              shiftKasir={shiftKasir}
+              holdOrders={holdOrders}
+              loading={dataLoading}
+              onRefresh={() => fetchAllData(true)}
+              onNotify={notify}
+            />
           )}
 
           {activeTab === 'menus' && (
@@ -420,6 +586,8 @@ export default function App() {
             <InventoryPage
               userId={userId}
               bahanBaku={bahanBaku}
+              menus={menus}
+              logStok={logStok}
               loading={dataLoading}
               onRefresh={() => fetchAllData(true)}
               onNotify={notify}
@@ -434,6 +602,9 @@ export default function App() {
               menus={menus}
               bahanBaku={bahanBaku}
               transaksi={transaksi}
+              shiftKasir={shiftKasir}
+              logStok={logStok}
+              holdOrders={holdOrders}
               onProfileUpdated={() => fetchAllData(true)}
               onNotify={notify}
             />

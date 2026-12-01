@@ -1,4 +1,12 @@
-import type { BahanBaku, MenuItem, Profile, Transaksi } from '../lib/supabase';
+import type {
+  BahanBaku,
+  HoldOrder,
+  LogStok,
+  MenuItem,
+  Profile,
+  ShiftKasir,
+  Transaksi,
+} from '../lib/supabase';
 
 export function formatRupiah(amount: number | null | undefined): string {
   const num = Number(amount ?? 0);
@@ -148,6 +156,9 @@ export function downloadJsonBackup(payload: {
   menus: MenuItem[];
   bahan_baku: BahanBaku[];
   transaksi: Transaksi[];
+  shift_kasir?: ShiftKasir[];
+  log_stok?: LogStok[];
+  hold_orders?: HoldOrder[];
 }): void {
   const json = JSON.stringify(payload, null, 2);
   const blob = new Blob([json], { type: 'application/json;charset=utf-8;' });

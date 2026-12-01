@@ -1,6 +1,15 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { DatabaseBackup, Download, Eye, EyeOff, KeyRound, Loader2, Save, Store } from 'lucide-react';
-import { supabase, type BahanBaku, type MenuItem, type Profile, type Transaksi } from '../lib/supabase';
+import {
+  supabase,
+  type BahanBaku,
+  type HoldOrder,
+  type LogStok,
+  type MenuItem,
+  type Profile,
+  type ShiftKasir,
+  type Transaksi,
+} from '../lib/supabase';
 import { downloadJsonBackup } from '../utils/format';
 
 interface SettingsPageProps {
@@ -10,6 +19,9 @@ interface SettingsPageProps {
   menus: MenuItem[];
   bahanBaku: BahanBaku[];
   transaksi: Transaksi[];
+  shiftKasir?: ShiftKasir[];
+  logStok?: LogStok[];
+  holdOrders?: HoldOrder[];
   onProfileUpdated: () => Promise<void>;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
 }
@@ -21,6 +33,9 @@ export function SettingsPage({
   menus,
   bahanBaku,
   transaksi,
+  shiftKasir = [],
+  logStok = [],
+  holdOrders = [],
   onProfileUpdated,
   onNotify,
 }: SettingsPageProps) {
@@ -80,6 +95,9 @@ export function SettingsPage({
       menus,
       bahan_baku: bahanBaku,
       transaksi,
+      shift_kasir: shiftKasir,
+      log_stok: logStok,
+      hold_orders: holdOrders,
     });
     onNotify('success', 'File backup database JSON berhasil diunduh.');
   };
