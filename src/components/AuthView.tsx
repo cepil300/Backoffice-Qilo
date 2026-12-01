@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { Coffee, Eye, EyeOff, Loader2, Store, Mail, Lock, AlertCircle, CheckCircle2 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
+import coffeeBarInterior from '../assets/images/coffee_bar_interior_1796096032911.jpg';
 
 interface AuthViewProps {
   onAuthSuccess: () => void;
@@ -122,7 +123,7 @@ export function AuthView({ onAuthSuccess }: AuthViewProps) {
         <div className="lg:col-span-5 relative bg-[#0B253C] text-white min-h-[220px] lg:min-h-[620px] flex flex-col justify-between overflow-hidden">
           {!imgFailed ? (
             <img
-              src="/src/assets/images/coffee_bar_interior_1796096032911.jpg"
+              src={coffeeBarInterior}
               alt="Suasana kedai kopi modern Qilo POS"
               referrerPolicy="no-referrer"
               onError={() => setImgFailed(true)}

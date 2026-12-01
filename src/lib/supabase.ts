@@ -1,8 +1,31 @@
 import { createClient } from '@supabase/supabase-js';
 
-export const SUPABASE_URL = 'https://rlroqjbuhqgiifszoutz.supabase.co';
-export const SUPABASE_ANON_KEY =
+const FALLBACK_SUPABASE_URL = 'https://rlroqjbuhqgiifszoutz.supabase.co';
+const FALLBACK_SUPABASE_ANON_KEY =
   'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJscm9xamJ1aHFnaWlmc3pvdXR6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYwODE3OTgsImV4cCI6MjExMTY1Nzc5OH0.6DBM0D25-3onaILhnossbEwHL73hPha-2xjX9VA5GWs';
+
+function resolveSafeSupabaseUrl(rawUrl: unknown): string {
+  const candidate = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (candidate) {
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return candidate;
+      }
+    } catch {
+      // Invalid URL in env var; fallback below
+    }
+  }
+  return FALLBACK_SUPABASE_URL;
+}
+
+function resolveSafeAnonKey(rawKey: unknown): string {
+  const candidate = typeof rawKey === 'string' ? rawKey.trim() : '';
+  return candidate || FALLBACK_SUPABASE_ANON_KEY;
+}
+
+export const SUPABASE_URL = resolveSafeSupabaseUrl(import.meta.env?.VITE_SUPABASE_URL);
+export const SUPABASE_ANON_KEY = resolveSafeAnonKey(import.meta.env?.VITE_SUPABASE_ANON_KEY);
 
 export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   auth: {
