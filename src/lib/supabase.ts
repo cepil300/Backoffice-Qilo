@@ -57,6 +57,7 @@ export function generateLocalId(): number {
 export interface Profile {
   id: string;
   nama_toko: string | null;
+  nama_pemilik?: string | null;
   tagline_toko?: string | null;
   alamat_toko?: string | null;
   telepon_toko?: string | null;
@@ -281,12 +282,19 @@ export interface WasteLog {
   cloud_id?: string | null;
   local_id?: number | null;
   user_id: string;
+  bahan_id?: string | null;
+  bahan_local_id?: number | null;
+  menu_id?: string | null;
+  menu_local_id?: number | null;
   nama_item?: string | null;
   satuan?: string | null;
   jumlah?: number | null;
+  qty?: number | null;
   total_kerugian?: number | null;
   estimasi_kerugian?: number | null;
   keterangan?: string | null;
+  catatan?: string | null;
+  oleh?: string | null;
   waktu?: number | string | null;
   tanggal?: number | string | null;
   created_at?: string | null;
@@ -301,10 +309,12 @@ const COLUMN_ALIAS_MAP: Record<string, string> = {
   aktif: 'is_active',
   bahan_id: 'bahan_baku_id',
   jumlah_pakai: 'takaran',
+  takaran: 'jumlah',
   harga: 'harga_tambahan',
   pin_owner: 'owner_pin',
   perubahan: 'jumlah_perubahan',
   keterangan: 'catatan',
+  total_kerugian: 'estimasi_kerugian',
 };
 
 function extractMissingColumn(error: { code?: string; message?: string } | null): string | null {
@@ -393,7 +403,7 @@ export async function insertLogStok(params: {
     'insert',
     'log_stok',
     {
-      id: generateCloudId(),
+      id: cloudId,
       cloud_id: cloudId,
       local_id: localId,
       user_id: params.userId,
@@ -416,6 +426,61 @@ export async function insertLogStok(params: {
   );
 
   return { cloudId, localId };
+}
+
+export async function deleteRecord(
+  table: string,
+  record: { id?: string | null; cloud_id?: string | null; local_id?: number | null },
+  userId: string
+): Promise<void> {
+  if (record.id) {
+    const { data, error } = await supabase
+      .from(table)
+      .delete()
+      .eq('id', record.id)
+      .eq('user_id', userId)
+      .select('*');
+    if (error) throw error;
+    if (data && data.length > 0) return;
+  }
+
+  if (record.cloud_id) {
+    const { data, error } = await supabase
+      .from(table)
+      .delete()
+      .eq('cloud_id', record.cloud_id)
+      .eq('user_id', userId)
+      .select('*');
+    if (error && !extractMissingColumn(error)) throw error;
+    if (data && data.length > 0) return;
+  }
+
+  if (record.local_id !== undefined && record.local_id !== null) {
+    const { error } = await supabase
+      .from(table)
+      .delete()
+      .eq('local_id', record.local_id)
+      .eq('user_id', userId);
+    if (error && !extractMissingColumn(error)) throw error;
+  }
+}
+
+export async function deleteByForeignKeys(
+  table: string,
+  userId: string,
+  conditions: Array<{ column: string; value: string | number | null | undefined }>
+): Promise<void> {
+  for (const cond of conditions) {
+    if (cond.value === undefined || cond.value === null || cond.value === '') continue;
+    const { error } = await supabase
+      .from(table)
+      .delete()
+      .eq(cond.column, cond.value)
+      .eq('user_id', userId);
+    if (error && !extractMissingColumn(error)) {
+      throw error;
+    }
+  }
 }
 
 export interface AdjustBahanStockParams {
@@ -498,7 +563,8 @@ export async function sesuaikanStokBahan(params: AdjustBahanStockParams): Promis
 
   const updatePayload: Record<string, unknown> = {
     stok: nextStock,
-    cloud_id: cloudId,
+    cloud_id: typedRow?.cloud_id ?? params.bahanId,
+    local_id: typedRow?.local_id ?? generateLocalId(),
     updated_at: new Date().toISOString(),
   };
   if (params.hargaModalBaru !== undefined && Number.isFinite(params.hargaModalBaru)) {
@@ -610,7 +676,8 @@ export async function sesuaikanStokMenu(params: AdjustMenuStockParams): Promise<
     'menus',
     {
       stok_langsung: nextStock,
-      cloud_id: cloudId,
+      cloud_id: typedRow?.cloud_id ?? params.menuId,
+      local_id: typedRow?.local_id ?? generateLocalId(),
       updated_at: new Date().toISOString(),
     },
     { eq: { id: params.menuId, user_id: params.userId } }
@@ -657,10 +724,11 @@ export async function catatPengeluaranKas(params: {
     'insert',
     'pengeluaran_kas',
     {
-      id: generateCloudId(),
+      id: cloudId,
       cloud_id: cloudId,
       local_id: localId,
       user_id: params.userId,
+      ...(params.shiftId ? { shift_id: params.shiftId } : {}),
       kategori_pengeluaran: params.kategori.trim() || 'OPERASIONAL',
       keterangan: params.keterangan.trim(),
       jumlah: Math.max(0, Math.round(params.jumlah)),
@@ -673,6 +741,62 @@ export async function catatPengeluaranKas(params: {
         kategori_pengeluaran: 'kategori_kas',
         jumlah: 'nominal',
         waktu: 'tanggal',
+        oleh: 'nama_kasir',
+      },
+    }
+  );
+
+  return { cloudId, localId };
+}
+
+export async function catatWasteLog(params: {
+  userId: string;
+  bahanId?: string | null;
+  bahanLocalId?: number | null;
+  menuId?: string | null;
+  menuLocalId?: number | null;
+  namaItem: string;
+  satuan: string;
+  jumlah: number;
+  totalKerugian: number;
+  keterangan?: string;
+  oleh?: string;
+  waktu?: number;
+  cloudId?: string;
+  localId?: number;
+}): Promise<{ cloudId: string; localId: number }> {
+  const cloudId = params.cloudId ?? generateCloudId();
+  const localId = params.localId ?? generateLocalId();
+  const waktu = params.waktu ?? Date.now();
+  const nowIso = new Date().toISOString();
+
+  await adaptiveMutate(
+    'insert',
+    'waste_log',
+    {
+      id: cloudId,
+      cloud_id: cloudId,
+      local_id: localId,
+      user_id: params.userId,
+      ...(params.bahanId ? { bahan_id: params.bahanId } : {}),
+      ...(params.bahanLocalId ? { bahan_local_id: params.bahanLocalId } : {}),
+      ...(params.menuId ? { menu_id: params.menuId } : {}),
+      ...(params.menuLocalId ? { menu_local_id: params.menuLocalId } : {}),
+      nama_item: params.namaItem.trim(),
+      satuan: params.satuan.trim() || 'pcs',
+      jumlah: params.jumlah,
+      total_kerugian: Math.max(0, Math.round(params.totalKerugian)),
+      keterangan: params.keterangan?.trim() || 'Pencatatan waste dari Web Backoffice',
+      oleh: params.oleh ?? 'Owner (Backoffice)',
+      waktu,
+      updated_at: nowIso,
+    },
+    {
+      aliasOverrides: {
+        jumlah: 'qty',
+        total_kerugian: 'estimasi_kerugian',
+        waktu: 'tanggal',
+        keterangan: 'catatan',
         oleh: 'nama_kasir',
       },
     }

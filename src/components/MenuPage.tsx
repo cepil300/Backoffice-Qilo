@@ -16,10 +16,11 @@ import {
 import {
   adaptiveMutate,
   catatPengeluaranKas,
+  deleteByForeignKeys,
+  deleteRecord,
   generateCloudId,
   generateLocalId,
   sesuaikanStokMenu,
-  supabase,
   type AddOn,
   type BahanBaku,
   type Kategori,
@@ -250,7 +251,7 @@ export function MenuPage({
     setSaving(true);
     try {
       const existingMenu = form.id ? menus.find((m) => m.id === form.id) : undefined;
-      const cloudId = form.cloud_id || existingMenu?.cloud_id || generateCloudId();
+      const cloudId = form.cloud_id || existingMenu?.cloud_id || form.id || generateCloudId();
       const localId = form.local_id || existingMenu?.local_id || generateLocalId();
       const targetId = form.id ?? cloudId;
       const matchedKategori = kategoriList.find(
@@ -316,24 +317,30 @@ export function MenuPage({
         );
       }
 
-      // Sync resep_menu when menu is Racikan Resep
-      if (!form.is_produk_jadi) {
-        const oldRecipes = resepMenu.filter(
-          (r) => r.menu_id === targetId || (localId && r.menu_local_id === localId)
-        );
-        for (const oldR of oldRecipes) {
-          await supabase.from('resep_menu').delete().eq('id', oldR.id).eq('user_id', userId);
-        }
+      // Clean up old resep_menu rows (both on update and if switched to Produk Jadi)
+      const oldRecipes = resepMenu.filter(
+        (r) => r.menu_id === targetId || (localId && r.menu_local_id === localId)
+      );
+      for (const oldR of oldRecipes) {
+        await deleteRecord('resep_menu', oldR, userId);
+      }
+      await deleteByForeignKeys('resep_menu', userId, [
+        { column: 'menu_id', value: targetId },
+        { column: 'menu_local_id', value: localId },
+      ]);
 
+      // Insert new resep_menu rows when menu is Racikan Resep
+      if (!form.is_produk_jadi) {
         for (const row of recipeRows) {
           const qty = Number(row.jumlah);
           if (!row.bahanId || !Number.isFinite(qty) || qty <= 0) continue;
           const bahan = bahanBaku.find((b) => b.id === row.bahanId);
           if (!bahan) continue;
 
+          const recipeCloudId = generateCloudId();
           await adaptiveMutate('insert', 'resep_menu', {
-            id: generateCloudId(),
-            cloud_id: generateCloudId(),
+            id: recipeCloudId,
+            cloud_id: recipeCloudId,
             local_id: generateLocalId(),
             user_id: userId,
             menu_id: targetId,
@@ -383,11 +390,13 @@ export function MenuPage({
       const nowIso = new Date().toISOString();
       if (editingKategori) {
         const oldName = editingKategori.nama;
+        const katLocalId = editingKategori.local_id ?? generateLocalId();
         await adaptiveMutate(
           'update',
           'kategori',
           {
-            local_id: editingKategori.local_id ?? generateLocalId(),
+            cloud_id: editingKategori.cloud_id ?? editingKategori.id,
+            local_id: katLocalId,
             nama,
             urutan,
             updated_at: nowIso,
@@ -396,20 +405,30 @@ export function MenuPage({
         );
 
         if (oldName && oldName !== nama) {
-          const affected = menus.filter((m) => (m.kategori || '').trim() === oldName.trim());
+          const affected = menus.filter(
+            (m) =>
+              m.kategori_id === editingKategori.id ||
+              (m.kategori || '').trim() === oldName.trim()
+          );
           for (const m of affected) {
             await adaptiveMutate(
               'update',
               'menus',
-              { kategori: nama, updated_at: nowIso },
+              {
+                kategori: nama,
+                kategori_id: editingKategori.id,
+                kategori_local_id: katLocalId,
+                updated_at: nowIso,
+              },
               { eq: { id: m.id, user_id: userId } }
             );
           }
         }
       } else {
+        const catCloudId = generateCloudId();
         await adaptiveMutate('insert', 'kategori', {
-          id: generateCloudId(),
-          cloud_id: generateCloudId(),
+          id: catCloudId,
+          cloud_id: catCloudId,
           local_id: generateLocalId(),
           user_id: userId,
           nama,
@@ -440,12 +459,23 @@ export function MenuPage({
     if (!deleteKategoriTarget) return;
     setDeletingKategori(true);
     try {
-      const { error } = await supabase
-        .from('kategori')
-        .delete()
-        .eq('id', deleteKategoriTarget.id)
-        .eq('user_id', userId);
-      if (error) throw error;
+      const nowIso = new Date().toISOString();
+      const linkedMenus = menus.filter(
+        (m) =>
+          m.kategori_id === deleteKategoriTarget.id ||
+          (deleteKategoriTarget.local_id &&
+            m.kategori_local_id === deleteKategoriTarget.local_id)
+      );
+      for (const m of linkedMenus) {
+        await adaptiveMutate(
+          'update',
+          'menus',
+          { kategori_id: null, kategori_local_id: null, updated_at: nowIso },
+          { eq: { id: m.id, user_id: userId } }
+        );
+      }
+
+      await deleteRecord('kategori', deleteKategoriTarget, userId);
 
       await onRefresh();
       onNotify('success', `Kategori "${deleteKategoriTarget.nama}" berhasil dihapus.`);
@@ -508,7 +538,8 @@ export function MenuPage({
     setSavingAddon(true);
     try {
       const nowIso = new Date().toISOString();
-      const targetId = editingAddon?.id ?? generateCloudId();
+      const aoCloudId = editingAddon?.cloud_id || editingAddon?.id || generateCloudId();
+      const targetId = editingAddon?.id ?? aoCloudId;
       const localId = editingAddon?.local_id ?? generateLocalId();
 
       await adaptiveMutate(
@@ -516,7 +547,7 @@ export function MenuPage({
         'add_ons',
         {
           id: targetId,
-          cloud_id: editingAddon?.cloud_id ?? generateCloudId(),
+          cloud_id: aoCloudId,
           local_id: localId,
           user_id: userId,
           nama,
@@ -530,8 +561,12 @@ export function MenuPage({
         (ra) => ra.add_on_id === targetId || (localId && ra.add_on_local_id === localId)
       );
       for (const oldR of oldAoRecipes) {
-        await supabase.from('resep_add_on').delete().eq('id', oldR.id).eq('user_id', userId);
+        await deleteRecord('resep_add_on', oldR, userId);
       }
+      await deleteByForeignKeys('resep_add_on', userId, [
+        { column: 'add_on_id', value: targetId },
+        { column: 'add_on_local_id', value: localId },
+      ]);
 
       for (const row of addonRecipes) {
         const qty = Number(row.jumlah);
@@ -539,9 +574,10 @@ export function MenuPage({
         const bahan = bahanBaku.find((b) => b.id === row.bahanId);
         if (!bahan) continue;
 
+        const rCloudId = generateCloudId();
         await adaptiveMutate('insert', 'resep_add_on', {
-          id: generateCloudId(),
-          cloud_id: generateCloudId(),
+          id: rCloudId,
+          cloud_id: rCloudId,
           local_id: generateLocalId(),
           user_id: userId,
           add_on_id: targetId,
@@ -575,12 +611,11 @@ export function MenuPage({
     if (!deleteAddonTarget) return;
     setDeletingAddon(true);
     try {
-      const { error } = await supabase
-        .from('add_ons')
-        .delete()
-        .eq('id', deleteAddonTarget.id)
-        .eq('user_id', userId);
-      if (error) throw error;
+      await deleteByForeignKeys('resep_add_on', userId, [
+        { column: 'add_on_id', value: deleteAddonTarget.id },
+        { column: 'add_on_local_id', value: deleteAddonTarget.local_id },
+      ]);
+      await deleteRecord('add_ons', deleteAddonTarget, userId);
 
       await onRefresh();
       onNotify('success', `Add-on "${deleteAddonTarget.nama}" berhasil dihapus.`);
@@ -656,12 +691,11 @@ export function MenuPage({
     if (!deleteTarget) return;
     setDeleting(true);
     try {
-      const { error } = await supabase
-        .from('menus')
-        .delete()
-        .eq('id', deleteTarget.id)
-        .eq('user_id', userId);
-      if (error) throw error;
+      await deleteByForeignKeys('resep_menu', userId, [
+        { column: 'menu_id', value: deleteTarget.id },
+        { column: 'menu_local_id', value: deleteTarget.local_id },
+      ]);
+      await deleteRecord('menus', deleteTarget, userId);
 
       await onRefresh();
       onNotify('success', `Menu "${deleteTarget.nama}" berhasil dihapus.`);

@@ -13,15 +13,16 @@ import {
   ShieldCheck,
   Store,
   Trash2,
+  User,
   UserPlus,
   Users,
   X,
 } from 'lucide-react';
 import {
   adaptiveMutate,
+  deleteRecord,
   generateCloudId,
   generateLocalId,
-  supabase,
   type AddOn,
   type BahanBaku,
   type HoldOrder,
@@ -133,6 +134,7 @@ export function SettingsPage({
   onNotify,
 }: SettingsPageProps) {
   // Identitas & Struk state
+  const [namaPemilik, setNamaPemilik] = useState('');
   const [namaToko, setNamaToko] = useState('');
   const [taglineToko, setTaglineToko] = useState('');
   const [alamatToko, setAlamatToko] = useState('');
@@ -169,6 +171,7 @@ export function SettingsPage({
   const [deletingEmp, setDeletingEmp] = useState(false);
 
   useEffect(() => {
+    setNamaPemilik(profile?.nama_pemilik || '');
     setNamaToko(profile?.nama_toko || '');
     setTaglineToko(profile?.tagline_toko || '');
     setAlamatToko(profile?.alamat_toko || '');
@@ -218,6 +221,7 @@ export function SettingsPage({
         'profiles',
         {
           id: userId,
+          nama_pemilik: namaPemilik.trim() || null,
           nama_toko: trimmedStore,
           tagline_toko: taglineToko.trim() || null,
           alamat_toko: alamatToko.trim() || null,
@@ -289,7 +293,7 @@ export function SettingsPage({
     setSavingEmp(true);
     try {
       const nowIso = new Date().toISOString();
-      const cloudId = empForm.cloud_id || generateCloudId();
+      const cloudId = empForm.cloud_id || empForm.id || generateCloudId();
       const localId = empForm.local_id || generateLocalId();
       const targetId = empForm.id ?? cloudId;
 
@@ -336,6 +340,7 @@ export function SettingsPage({
         'update',
         'karyawan',
         {
+          cloud_id: emp.cloud_id ?? emp.id,
           local_id: emp.local_id ?? generateLocalId(),
           aktif: nextActive,
           is_active: nextActive,
@@ -360,12 +365,7 @@ export function SettingsPage({
     if (!deleteEmpTarget) return;
     setDeletingEmp(true);
     try {
-      const { error } = await supabase
-        .from('karyawan')
-        .delete()
-        .eq('id', deleteEmpTarget.id)
-        .eq('user_id', userId);
-      if (error) throw error;
+      await deleteRecord('karyawan', deleteEmpTarget, userId);
 
       await onProfileUpdated();
       onNotify('success', `Karyawan "${deleteEmpTarget.nama}" berhasil dihapus.`);
@@ -552,6 +552,23 @@ export function SettingsPage({
             </div>
 
             <div>
+              <label htmlFor="settings-nama-pemilik" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                Nama Pemilik Toko
+              </label>
+              <div className="relative">
+                <User className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="settings-nama-pemilik"
+                  type="text"
+                  value={namaPemilik}
+                  onChange={(e) => setNamaPemilik(e.target.value)}
+                  placeholder="Contoh: Budi Santoso"
+                  className="w-full pl-10 pr-4 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                />
+              </div>
+            </div>
+
+            <div>
               <label htmlFor="settings-nama-toko" className="block text-sm font-medium text-[#0F172A] mb-1.5">
                 Nama Toko / Kedai
               </label>
@@ -583,20 +600,6 @@ export function SettingsPage({
               />
             </div>
 
-            <div>
-              <label htmlFor="settings-telepon" className="block text-sm font-medium text-[#0F172A] mb-1.5">
-                Nomor Telepon / WhatsApp
-              </label>
-              <input
-                id="settings-telepon"
-                type="text"
-                value={teleponToko}
-                onChange={(e) => setTeleponToko(e.target.value)}
-                placeholder="Contoh: 0812-3456-7890"
-                className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-              />
-            </div>
-
             <div className="sm:col-span-2">
               <label htmlFor="settings-alamat" className="block text-sm font-medium text-[#0F172A] mb-1.5">
                 Alamat Toko
@@ -612,15 +615,15 @@ export function SettingsPage({
             </div>
 
             <div>
-              <label htmlFor="settings-footer" className="block text-sm font-medium text-[#0F172A] mb-1.5">
-                Catatan Footer Struk
+              <label htmlFor="settings-telepon" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                Nomor Telepon / WhatsApp
               </label>
               <input
-                id="settings-footer"
+                id="settings-telepon"
                 type="text"
-                value={footerStruk}
-                onChange={(e) => setFooterStruk(e.target.value)}
-                placeholder="Terima kasih telah berkunjung!"
+                value={teleponToko}
+                onChange={(e) => setTeleponToko(e.target.value)}
+                placeholder="Contoh: 0812-3456-7890"
                 className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
               />
             </div>
@@ -638,6 +641,20 @@ export function SettingsPage({
                 <option value="58mm">58mm (Standar Bluetooth Thermal)</option>
                 <option value="80mm">80mm (Lebar Kasir Meja)</option>
               </select>
+            </div>
+
+            <div className="sm:col-span-2">
+              <label htmlFor="settings-footer" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                Catatan Footer Struk
+              </label>
+              <input
+                id="settings-footer"
+                type="text"
+                value={footerStruk}
+                onChange={(e) => setFooterStruk(e.target.value)}
+                placeholder="Terima kasih telah berkunjung!"
+                className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+              />
             </div>
           </div>
 

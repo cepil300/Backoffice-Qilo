@@ -55,11 +55,13 @@ type SyncRecord = {
   id: string;
   cloud_id?: string | null;
   local_id?: number | null;
+  user_id?: string | null;
 };
 
 function mergeRealtimeRecord<T extends SyncRecord>(
   prev: T[],
   payload: RealtimePostgresChangesPayload<T>,
+  userId: string,
   sortFn?: (a: T, b: T) => number
 ): T[] {
   let next = prev;
@@ -67,28 +69,44 @@ function mergeRealtimeRecord<T extends SyncRecord>(
   if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
     const incoming = payload.new as T | undefined;
     if (!incoming || !incoming.id) return prev;
+    if (incoming.user_id && incoming.user_id !== userId) return prev;
 
     const existingIdx = prev.findIndex(
       (item) =>
-        item.id === incoming.id ||
+        String(item.id) === String(incoming.id) ||
         (Boolean(incoming.cloud_id) && item.cloud_id === incoming.cloud_id) ||
-        (Boolean(incoming.local_id) && item.local_id === incoming.local_id)
+        (incoming.local_id !== undefined &&
+          incoming.local_id !== null &&
+          item.local_id === incoming.local_id)
     );
 
     if (existingIdx >= 0) {
-      next = prev.map((item, idx) => (idx === existingIdx ? incoming : item));
+      next = prev.map((item, idx) =>
+        idx === existingIdx ? { ...item, ...incoming } : item
+      );
     } else {
       next = [incoming, ...prev];
     }
   } else if (payload.eventType === 'DELETE') {
     const removed = payload.old as Partial<T> | undefined;
-    if (!removed?.id && !removed?.cloud_id && !removed?.local_id) return prev;
-    next = prev.filter(
-      (item) =>
-        item.id !== removed.id &&
-        (!removed.cloud_id || item.cloud_id !== removed.cloud_id) &&
-        (!removed.local_id || item.local_id !== removed.local_id)
-    );
+    const hasLocalId = removed?.local_id !== undefined && removed?.local_id !== null;
+    if (!removed?.id && !removed?.cloud_id && !hasLocalId) return prev;
+    next = prev.filter((item) => {
+      if (
+        removed.id !== undefined &&
+        removed.id !== null &&
+        String(item.id) === String(removed.id)
+      ) {
+        return false;
+      }
+      if (removed.cloud_id && item.cloud_id && item.cloud_id === removed.cloud_id) {
+        return false;
+      }
+      if (hasLocalId && item.local_id === removed.local_id) {
+        return false;
+      }
+      return true;
+    });
   }
 
   return sortFn ? [...next].sort(sortFn) : next;
@@ -363,13 +381,22 @@ export default function App() {
     fetchAllData(false);
 
     const channel = supabase
-      .channel('qilo-backoffice-realtime')
+      .channel(`qilo-backoffice-realtime-${userId}`)
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'transaksi', filter: `user_id=eq.${userId}` },
+        { event: '*', schema: 'public', table: 'transaksi' },
         (payload) => {
           const typedPayload = payload as RealtimePostgresChangesPayload<Transaksi>;
-          setTransaksi((prev) => mergeRealtimeRecord(prev, typedPayload, sortTransaksiDesc));
+          if (
+            (typedPayload.eventType === 'INSERT' || typedPayload.eventType === 'UPDATE') &&
+            typedPayload.new?.user_id &&
+            typedPayload.new.user_id !== userId
+          ) {
+            return;
+          }
+          setTransaksi((prev) =>
+            mergeRealtimeRecord(prev, typedPayload, userId, sortTransaksiDesc)
+          );
           if (typedPayload.eventType === 'INSERT' && typedPayload.new) {
             const trx = typedPayload.new;
             notify(
@@ -381,10 +408,17 @@ export default function App() {
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'menus', filter: `user_id=eq.${userId}` },
+        { event: '*', schema: 'public', table: 'menus' },
         (payload) => {
           const typedPayload = payload as RealtimePostgresChangesPayload<MenuItem>;
-          setMenus((prev) => mergeRealtimeRecord(prev, typedPayload, sortByNamaAsc));
+          if (
+            (typedPayload.eventType === 'INSERT' || typedPayload.eventType === 'UPDATE') &&
+            typedPayload.new?.user_id &&
+            typedPayload.new.user_id !== userId
+          ) {
+            return;
+          }
+          setMenus((prev) => mergeRealtimeRecord(prev, typedPayload, userId, sortByNamaAsc));
           if (
             (typedPayload.eventType === 'INSERT' || typedPayload.eventType === 'UPDATE') &&
             typedPayload.new?.is_produk_jadi &&
@@ -399,10 +433,17 @@ export default function App() {
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'bahan_baku', filter: `user_id=eq.${userId}` },
+        { event: '*', schema: 'public', table: 'bahan_baku' },
         (payload) => {
           const typedPayload = payload as RealtimePostgresChangesPayload<BahanBaku>;
-          setBahanBaku((prev) => mergeRealtimeRecord(prev, typedPayload, sortByNamaAsc));
+          if (
+            (typedPayload.eventType === 'INSERT' || typedPayload.eventType === 'UPDATE') &&
+            typedPayload.new?.user_id &&
+            typedPayload.new.user_id !== userId
+          ) {
+            return;
+          }
+          setBahanBaku((prev) => mergeRealtimeRecord(prev, typedPayload, userId, sortByNamaAsc));
           if (
             (typedPayload.eventType === 'INSERT' || typedPayload.eventType === 'UPDATE') &&
             typedPayload.new &&
@@ -417,94 +458,104 @@ export default function App() {
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'shift_kasir', filter: `user_id=eq.${userId}` },
+        { event: '*', schema: 'public', table: 'shift_kasir' },
         (payload) => {
           const typedPayload = payload as RealtimePostgresChangesPayload<ShiftKasir>;
-          setShiftKasir((prev) => mergeRealtimeRecord(prev, typedPayload, sortShiftDesc));
+          setShiftKasir((prev) => mergeRealtimeRecord(prev, typedPayload, userId, sortShiftDesc));
         }
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'log_stok', filter: `user_id=eq.${userId}` },
+        { event: '*', schema: 'public', table: 'log_stok' },
         (payload) => {
           const typedPayload = payload as RealtimePostgresChangesPayload<LogStok>;
           setLogStok((prev) =>
-            mergeRealtimeRecord(prev, typedPayload, sortLogStokDesc).slice(0, 200)
+            mergeRealtimeRecord(prev, typedPayload, userId, sortLogStokDesc).slice(0, 200)
           );
         }
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'hold_orders', filter: `user_id=eq.${userId}` },
+        { event: '*', schema: 'public', table: 'hold_orders' },
         (payload) => {
           const typedPayload = payload as RealtimePostgresChangesPayload<HoldOrder>;
-          setHoldOrders((prev) => mergeRealtimeRecord(prev, typedPayload, sortHoldOrderDesc));
+          setHoldOrders((prev) =>
+            mergeRealtimeRecord(prev, typedPayload, userId, sortHoldOrderDesc)
+          );
         }
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'karyawan', filter: `user_id=eq.${userId}` },
+        { event: '*', schema: 'public', table: 'karyawan' },
         (payload) => {
           const typedPayload = payload as RealtimePostgresChangesPayload<Karyawan>;
-          setKaryawan((prev) => mergeRealtimeRecord(prev, typedPayload, sortByNamaAsc));
+          setKaryawan((prev) => mergeRealtimeRecord(prev, typedPayload, userId, sortByNamaAsc));
         }
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'kategori', filter: `user_id=eq.${userId}` },
+        { event: '*', schema: 'public', table: 'kategori' },
         (payload) => {
           const typedPayload = payload as RealtimePostgresChangesPayload<Kategori>;
-          setKategoriList((prev) => mergeRealtimeRecord(prev, typedPayload, sortKategoriAsc));
+          setKategoriList((prev) =>
+            mergeRealtimeRecord(prev, typedPayload, userId, sortKategoriAsc)
+          );
         }
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'pengeluaran_kas', filter: `user_id=eq.${userId}` },
+        { event: '*', schema: 'public', table: 'pengeluaran_kas' },
         (payload) => {
           const typedPayload = payload as RealtimePostgresChangesPayload<PengeluaranKas>;
           setPengeluaranKas((prev) =>
-            mergeRealtimeRecord(prev, typedPayload, sortPengeluaranDesc)
+            mergeRealtimeRecord(prev, typedPayload, userId, sortPengeluaranDesc)
           );
         }
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'waste_log', filter: `user_id=eq.${userId}` },
+        { event: '*', schema: 'public', table: 'waste_log' },
         (payload) => {
           const typedPayload = payload as RealtimePostgresChangesPayload<WasteLog>;
-          setWasteLog((prev) => mergeRealtimeRecord(prev, typedPayload, sortWasteDesc));
+          setWasteLog((prev) => mergeRealtimeRecord(prev, typedPayload, userId, sortWasteDesc));
         }
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'resep_menu', filter: `user_id=eq.${userId}` },
+        { event: '*', schema: 'public', table: 'resep_menu' },
         (payload) => {
           const typedPayload = payload as RealtimePostgresChangesPayload<ResepMenu>;
-          setResepMenu((prev) => mergeRealtimeRecord(prev, typedPayload));
+          setResepMenu((prev) => mergeRealtimeRecord(prev, typedPayload, userId));
         }
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'add_ons', filter: `user_id=eq.${userId}` },
+        { event: '*', schema: 'public', table: 'add_ons' },
         (payload) => {
           const typedPayload = payload as RealtimePostgresChangesPayload<AddOn>;
-          setAddOns((prev) => mergeRealtimeRecord(prev, typedPayload, sortByNamaAsc));
+          setAddOns((prev) => mergeRealtimeRecord(prev, typedPayload, userId, sortByNamaAsc));
         }
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'resep_add_on', filter: `user_id=eq.${userId}` },
+        { event: '*', schema: 'public', table: 'resep_add_on' },
         (payload) => {
           const typedPayload = payload as RealtimePostgresChangesPayload<ResepAddOn>;
-          setResepAddOn((prev) => mergeRealtimeRecord(prev, typedPayload));
+          setResepAddOn((prev) => mergeRealtimeRecord(prev, typedPayload, userId));
         }
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'profiles', filter: `id=eq.${userId}` },
+        { event: '*', schema: 'public', table: 'profiles' },
         (payload) => {
           if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
-            setProfile((payload.new as Profile) ?? null);
+            const incoming = payload.new as Profile | undefined;
+            if (!incoming || (incoming.id && incoming.id !== userId)) return;
+            setProfile((prev) => (prev ? { ...prev, ...incoming } : incoming));
+          } else if (payload.eventType === 'DELETE') {
+            const removed = payload.old as Partial<Profile> | undefined;
+            if (removed?.id && removed.id !== userId) return;
+            setProfile(null);
           }
         }
       )
@@ -562,16 +613,11 @@ export default function App() {
       <aside className="hidden lg:flex lg:flex-col lg:w-[264px] lg:fixed lg:inset-y-0 lg:left-0 bg-white border-r border-[#DCE7F0] z-30">
         {/* Brand Header */}
         <div className="p-6 border-b border-[#E6EEF5]">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-[#00A2E8] flex items-center justify-center text-white shrink-0">
-              <Coffee className="w-5 h-5" />
-            </div>
-            <div className="min-w-0">
-              <span className="text-base font-bold text-[#0F172A] block truncate">
-                {storeName}
-              </span>
-              <span className="text-xs text-[#64748B] block truncate">Qilo Point of Sale</span>
-            </div>
+          <div className="min-w-0">
+            <span className="text-base font-bold text-[#0F172A] block truncate">
+              {storeName}
+            </span>
+            <span className="text-xs text-[#64748B] block truncate">Qilo Point of Sale</span>
           </div>
         </div>
 
@@ -615,7 +661,12 @@ export default function App() {
         <div className="p-4 border-t border-[#E6EEF5] space-y-3">
           <div className="px-3 py-2.5 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5]">
             <span className="text-[11px] text-[#64748B] block">Akun Terhubung</span>
-            <span className="text-xs font-semibold text-[#0F172A] block truncate mt-0.5">
+            {profile?.nama_pemilik?.trim() && (
+              <span className="text-xs font-bold text-[#0F172A] block truncate mt-0.5">
+                {profile.nama_pemilik.trim()}
+              </span>
+            )}
+            <span className="text-xs font-semibold text-[#475569] block truncate mt-0.5">
               {userEmail}
             </span>
           </div>
@@ -633,14 +684,11 @@ export default function App() {
 
       {/* Mobile Top Header */}
       <header className="lg:hidden sticky top-0 z-30 bg-white border-b border-[#DCE7F0] px-4 py-3 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-8 h-8 rounded-lg bg-[#00A2E8] flex items-center justify-center text-white shrink-0">
-            <Coffee className="w-4 h-4" />
-          </div>
-          <div className="min-w-0">
-            <span className="text-sm font-bold text-[#0F172A] block truncate">{storeName}</span>
-            <span className="text-[11px] text-[#64748B] block truncate">{userEmail}</span>
-          </div>
+        <div className="min-w-0">
+          <span className="text-sm font-bold text-[#0F172A] block truncate">{storeName}</span>
+          <span className="text-[11px] text-[#64748B] block truncate">
+            {profile?.nama_pemilik?.trim() ? `${profile.nama_pemilik.trim()} · ${userEmail}` : userEmail}
+          </span>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">

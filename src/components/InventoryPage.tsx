@@ -15,10 +15,11 @@ import {
 import {
   adaptiveMutate,
   catatPengeluaranKas,
+  deleteByForeignKeys,
+  deleteRecord,
   generateCloudId,
   generateLocalId,
   sesuaikanStokBahan,
-  supabase,
   type BahanBaku,
   type LogStok,
   type MenuItem,
@@ -289,7 +290,7 @@ export function InventoryPage({
     setSavingForm(true);
     try {
       const existingItem = form.id ? bahanBaku.find((b) => b.id === form.id) : undefined;
-      const cloudId = form.cloud_id || existingItem?.cloud_id || generateCloudId();
+      const cloudId = form.cloud_id || existingItem?.cloud_id || form.id || generateCloudId();
       const localId = form.local_id || existingItem?.local_id || generateLocalId();
       const targetId = form.id ?? cloudId;
       const nowIso = new Date().toISOString();
@@ -429,12 +430,17 @@ export function InventoryPage({
     if (!deleteTarget) return;
     setDeleting(true);
     try {
-      const { error } = await supabase
-        .from('bahan_baku')
-        .delete()
-        .eq('id', deleteTarget.id)
-        .eq('user_id', userId);
-      if (error) throw error;
+      await deleteByForeignKeys('resep_menu', userId, [
+        { column: 'bahan_id', value: deleteTarget.id },
+        { column: 'bahan_baku_id', value: deleteTarget.id },
+        { column: 'bahan_local_id', value: deleteTarget.local_id },
+      ]);
+      await deleteByForeignKeys('resep_add_on', userId, [
+        { column: 'bahan_id', value: deleteTarget.id },
+        { column: 'bahan_baku_id', value: deleteTarget.id },
+        { column: 'bahan_local_id', value: deleteTarget.local_id },
+      ]);
+      await deleteRecord('bahan_baku', deleteTarget, userId);
 
       await onRefresh();
       onNotify('success', `Bahan "${deleteTarget.nama}" berhasil dihapus.`);
