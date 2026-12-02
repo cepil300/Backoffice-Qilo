@@ -116,6 +116,7 @@ export interface MenuItem {
   hpp: number;
   harga_modal?: number | null;
   pakai_resep?: boolean | null;
+  has_add_on?: boolean | null;
   is_produk_jadi: boolean;
   stok_langsung: number;
   stok?: number | null;
@@ -177,6 +178,18 @@ export interface ResepAddOn {
   jumlah?: number | null;
   jumlah_pakai?: number | null;
   takaran?: number | null;
+  updated_at?: string | null;
+}
+
+export interface MenuAddOnCrossRef {
+  id: string;
+  cloud_id?: string | null;
+  local_id?: number | null;
+  user_id: string;
+  menu_id?: string | null;
+  menu_local_id?: number | null;
+  add_on_id?: string | null;
+  add_on_local_id?: number | null;
   updated_at?: string | null;
 }
 

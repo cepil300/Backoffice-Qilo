@@ -25,6 +25,7 @@ import {
   type AddOn,
   type BahanBaku,
   type Kategori,
+  type MenuAddOnCrossRef,
   type MenuItem,
   type ResepAddOn,
   type ResepMenu,
@@ -40,6 +41,7 @@ interface MenuPageProps {
   resepMenu?: ResepMenu[];
   addOns?: AddOn[];
   resepAddOn?: ResepAddOn[];
+  menuAddOns?: MenuAddOnCrossRef[];
   loading: boolean;
   onRefresh: () => Promise<void>;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
@@ -90,6 +92,7 @@ export function MenuPage({
   resepMenu = [],
   addOns = [],
   resepAddOn = [],
+  menuAddOns = [],
   loading,
   onRefresh,
   onNotify,
@@ -99,6 +102,11 @@ export function MenuPage({
   const [modalOpen, setModalOpen] = useState(false);
   const [form, setForm] = useState<MenuFormState>(EMPTY_FORM);
   const [recipeRows, setRecipeRows] = useState<RecipeDraftRow[]>([]);
+  const [selectedAddonIds, setSelectedAddonIds] = useState<string[]>([]);
+  const [quickAddonOpen, setQuickAddonOpen] = useState(false);
+  const [quickAddonNama, setQuickAddonNama] = useState('');
+  const [quickAddonHarga, setQuickAddonHarga] = useState('');
+  const [savingQuickAddon, setSavingQuickAddon] = useState(false);
   const [saving, setSaving] = useState(false);
 
   // Category CRUD Modal
@@ -181,6 +189,10 @@ export function MenuPage({
       kategori: categories[0] || DEFAULT_CATEGORIES[0],
     });
     setRecipeRows([]);
+    setSelectedAddonIds([]);
+    setQuickAddonOpen(false);
+    setQuickAddonNama('');
+    setQuickAddonHarga('');
     setModalOpen(true);
   };
 
@@ -220,7 +232,75 @@ export function MenuPage({
         })
         .filter((r): r is RecipeDraftRow => Boolean(r))
     );
+
+    const linkedRefs = menuAddOns.filter(
+      (ref) =>
+        ref.menu_id === menu.id ||
+        (menu.local_id !== null &&
+          menu.local_id !== undefined &&
+          ref.menu_local_id === menu.local_id)
+    );
+    const linkedAddonIds = linkedRefs
+      .map((ref) => {
+        const matchedAo = addOns.find(
+          (ao) =>
+            (ref.add_on_id && ao.id === ref.add_on_id) ||
+            (ref.add_on_local_id !== null &&
+              ref.add_on_local_id !== undefined &&
+              ao.local_id === ref.add_on_local_id)
+        );
+        return matchedAo?.id ?? null;
+      })
+      .filter((id): id is string => Boolean(id));
+    setSelectedAddonIds(Array.from(new Set(linkedAddonIds)));
+    setQuickAddonOpen(false);
+    setQuickAddonNama('');
+    setQuickAddonHarga('');
     setModalOpen(true);
+  };
+
+  const handleToggleMenuAddon = (addonId: string) => {
+    setSelectedAddonIds((prev) =>
+      prev.includes(addonId) ? prev.filter((id) => id !== addonId) : [...prev, addonId]
+    );
+  };
+
+  const handleQuickCreateAddon = async () => {
+    const nama = quickAddonNama.trim();
+    const hargaTambahan = Math.max(0, Math.round(Number(quickAddonHarga) || 0));
+    if (!nama) {
+      onNotify('error', 'Nama add-on tidak boleh kosong.');
+      return;
+    }
+
+    setSavingQuickAddon(true);
+    try {
+      const nowIso = new Date().toISOString();
+      const aoCloudId = generateCloudId();
+      const localId = generateLocalId();
+
+      await adaptiveMutate('insert', 'add_ons', {
+        id: aoCloudId,
+        cloud_id: aoCloudId,
+        local_id: localId,
+        user_id: userId,
+        nama,
+        harga_tambahan: hargaTambahan,
+        aktif: true,
+        updated_at: nowIso,
+      });
+
+      await onRefresh();
+      setSelectedAddonIds((prev) => (prev.includes(aoCloudId) ? prev : [...prev, aoCloudId]));
+      setQuickAddonNama('');
+      setQuickAddonHarga('');
+      setQuickAddonOpen(false);
+      onNotify('success', `Add-on "${nama}" ditambahkan dan dipilih untuk menu ini.`);
+    } catch (err: unknown) {
+      onNotify('error', getErrorMessage(err, 'Gagal menambahkan add-on baru.'));
+    } finally {
+      setSavingQuickAddon(false);
+    }
   };
 
   const openRestockModal = (menu: MenuItem) => {
@@ -261,6 +341,8 @@ export function MenuPage({
       );
       const nowIso = new Date().toISOString();
 
+      const hasAddOn = selectedAddonIds.length > 0;
+
       if (
         form.id &&
         existingMenu &&
@@ -282,6 +364,7 @@ export function MenuPage({
             harga_jual: hargaJual,
             hpp,
             pakai_resep: !form.is_produk_jadi,
+            has_add_on: hasAddOn,
             is_produk_jadi: form.is_produk_jadi,
             updated_at: nowIso,
           },
@@ -311,6 +394,7 @@ export function MenuPage({
             harga_jual: hargaJual,
             hpp,
             pakai_resep: !form.is_produk_jadi,
+            has_add_on: hasAddOn,
             is_produk_jadi: form.is_produk_jadi,
             stok_langsung: stokLangsung,
             updated_at: nowIso,
@@ -354,6 +438,45 @@ export function MenuPage({
             updated_at: nowIso,
           });
         }
+      }
+
+      // Clean up old menu_add_on_cross_ref rows and insert selected Add-Ons
+      const oldCrossRefs = menuAddOns.filter(
+        (ref) => ref.menu_id === targetId || (localId && ref.menu_local_id === localId)
+      );
+      for (const oldRef of oldCrossRefs) {
+        await deleteRecord('menu_add_on_cross_ref', oldRef, userId);
+      }
+      await deleteByForeignKeys('menu_add_on_cross_ref', userId, [
+        { column: 'menu_id', value: targetId },
+        { column: 'menu_local_id', value: localId },
+      ]);
+
+      for (const addonId of selectedAddonIds) {
+        const addon = addOns.find((a) => a.id === addonId);
+        if (!addon) continue;
+
+        let addonLocalId = addon.local_id ?? null;
+        if (addonLocalId === null) {
+          addonLocalId = generateLocalId();
+          await adaptiveMutate(
+            'update',
+            'add_ons',
+            { local_id: addonLocalId, updated_at: nowIso },
+            { eq: { id: addon.id, user_id: userId } }
+          );
+        }
+
+        const refCloudId = generateCloudId();
+        await adaptiveMutate('insert', 'menu_add_on_cross_ref', {
+          id: refCloudId,
+          user_id: userId,
+          menu_id: targetId,
+          menu_local_id: localId,
+          add_on_id: addon.id,
+          add_on_local_id: addonLocalId,
+          updated_at: nowIso,
+        });
       }
 
       await onRefresh();
@@ -614,6 +737,10 @@ export function MenuPage({
         { column: 'add_on_id', value: deleteAddonTarget.id },
         { column: 'add_on_local_id', value: deleteAddonTarget.local_id },
       ]);
+      await deleteByForeignKeys('menu_add_on_cross_ref', userId, [
+        { column: 'add_on_id', value: deleteAddonTarget.id },
+        { column: 'add_on_local_id', value: deleteAddonTarget.local_id },
+      ]);
       await deleteRecord('add_ons', deleteAddonTarget, userId);
 
       await onRefresh();
@@ -686,6 +813,10 @@ export function MenuPage({
     setDeleting(true);
     try {
       await deleteByForeignKeys('resep_menu', userId, [
+        { column: 'menu_id', value: deleteTarget.id },
+        { column: 'menu_local_id', value: deleteTarget.local_id },
+      ]);
+      await deleteByForeignKeys('menu_add_on_cross_ref', userId, [
         { column: 'menu_id', value: deleteTarget.id },
         { column: 'menu_local_id', value: deleteTarget.local_id },
       ]);
@@ -870,11 +1001,21 @@ export function MenuPage({
                       r.menu_id === menu.id ||
                       (menu.local_id && r.menu_local_id === menu.local_id)
                   ).length;
+                  const addonCount = menuAddOns.filter(
+                    (ref) =>
+                      ref.menu_id === menu.id ||
+                      (menu.local_id && ref.menu_local_id === menu.local_id)
+                  ).length;
 
                   return (
                     <tr key={menu.id} className="hover:bg-[#F4F8FB] transition-colors">
                       <td className="py-3.5 px-5 font-semibold text-[#0F172A] whitespace-nowrap">
-                        {menu.nama}
+                        <span>{menu.nama}</span>
+                        {addonCount > 0 && (
+                          <span className="ml-2 px-1.5 py-0.5 text-[11px] font-medium bg-[#E8F7FE] text-[#0077AD] border border-[#CBEAF9] rounded">
+                            +{addonCount} add-on
+                          </span>
+                        )}
                       </td>
                       <td className="py-3.5 px-4 text-[#475569] whitespace-nowrap">
                         {menu.kategori || '-'}
@@ -1204,6 +1345,99 @@ export function MenuPage({
                           })}
                         </div>
                       )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Add-On / Topping Selection */}
+                <div className="pt-3 border-t border-[#E6EEF5] space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <Sparkles className="w-4 h-4 text-[#00A2E8]" />
+                      <span className="text-sm font-semibold text-[#0F172A]">
+                        Add-On / Topping ({selectedAddonIds.length} dipilih)
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setQuickAddonOpen((v) => !v)}
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-[#0077AD] hover:underline"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      {quickAddonOpen ? 'Tutup Form' : 'Buat Add-On Baru'}
+                    </button>
+                  </div>
+
+                  {quickAddonOpen && (
+                    <div className="p-3 rounded-xl bg-[#E8F7FE]/60 border border-[#CBEAF9] space-y-2.5">
+                      <span className="text-xs font-semibold text-[#0077AD] block">
+                        Tambah Add-On Baru Langsung
+                      </span>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <input
+                          type="text"
+                          value={quickAddonNama}
+                          onChange={(e) => setQuickAddonNama(e.target.value)}
+                          placeholder="Nama add-on (misal: Oat Milk)"
+                          className="sm:col-span-2 px-3 py-1.5 bg-white border border-[#CBD9E6] rounded-lg text-xs text-[#0F172A]"
+                        />
+                        <input
+                          type="number"
+                          min="0"
+                          step="100"
+                          value={quickAddonHarga}
+                          onChange={(e) => setQuickAddonHarga(e.target.value)}
+                          placeholder="Harga (Rp)"
+                          className="px-3 py-1.5 bg-white border border-[#CBD9E6] rounded-lg text-xs font-mono text-[#0F172A]"
+                        />
+                      </div>
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          onClick={handleQuickCreateAddon}
+                          disabled={savingQuickAddon}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-lg disabled:opacity-60"
+                        >
+                          {savingQuickAddon && <Loader2 className="w-3 h-3 animate-spin" />}
+                          Simpan &amp; Pasang ke Menu
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {addOns.length === 0 ? (
+                    <p className="text-xs text-[#64748B] bg-[#F4F8FB] border border-[#E6EEF5] rounded-xl p-3">
+                      Belum ada add-on tersedia. Klik &ldquo;Buat Add-On Baru&rdquo; di atas untuk menambahkan topping atau varian.
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-44 overflow-y-auto pr-0.5">
+                      {addOns.map((ao) => {
+                        const checked = selectedAddonIds.includes(ao.id);
+                        const harga = Number(ao.harga_tambahan ?? ao.harga ?? 0);
+                        return (
+                          <label
+                            key={ao.id}
+                            className={`flex items-center justify-between gap-2.5 px-3 py-2 rounded-xl border text-xs cursor-pointer transition-colors ${
+                              checked
+                                ? 'bg-[#E8F7FE] border-[#00A2E8] text-[#0F172A]'
+                                : 'bg-[#F4F8FB] border-[#E6EEF5] text-[#475569] hover:bg-white'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => handleToggleMenuAddon(ao.id)}
+                                className="rounded border-[#CBD9E6] text-[#00A2E8] focus:ring-[#00A2E8]"
+                              />
+                              <span className="font-medium text-[#0F172A] truncate">{ao.nama}</span>
+                            </span>
+                            <span className="font-mono text-[11px] font-semibold text-[#0077AD] shrink-0">
+                              +{formatRupiah(harga)}
+                            </span>
+                          </label>
+                        );
+                      })}
                     </div>
                   )}
                 </div>

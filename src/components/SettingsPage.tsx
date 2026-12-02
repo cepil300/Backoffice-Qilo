@@ -31,6 +31,7 @@ import {
   type Karyawan,
   type Kategori,
   type LogStok,
+  type MenuAddOnCrossRef,
   type MenuItem,
   type PengeluaranKas,
   type Profile,
@@ -54,6 +55,7 @@ interface SettingsPageProps {
   resepMenu?: ResepMenu[];
   addOns?: AddOn[];
   resepAddOn?: ResepAddOn[];
+  menuAddOns?: MenuAddOnCrossRef[];
   transaksi: Transaksi[];
   pengeluaranKas?: PengeluaranKas[];
   wasteLog?: WasteLog[];
@@ -126,6 +128,7 @@ export function SettingsPage({
   resepMenu = [],
   addOns = [],
   resepAddOn = [],
+  menuAddOns = [],
   transaksi,
   pengeluaranKas = [],
   wasteLog = [],
@@ -408,6 +411,7 @@ export function SettingsPage({
       resep_menu: resepMenu,
       add_ons: addOns,
       resep_add_on: resepAddOn,
+      menu_add_on_cross_ref: menuAddOns,
       transaksi,
       pengeluaran_kas: pengeluaranKas,
       waste_log: wasteLog,

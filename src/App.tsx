@@ -20,6 +20,7 @@ import {
   type Karyawan,
   type Kategori,
   type LogStok,
+  type MenuAddOnCrossRef,
   type MenuItem,
   type PengeluaranKas,
   type Profile,
@@ -221,6 +222,7 @@ export default function App() {
   const [resepMenu, setResepMenu] = useState<ResepMenu[]>([]);
   const [addOns, setAddOns] = useState<AddOn[]>([]);
   const [resepAddOn, setResepAddOn] = useState<ResepAddOn[]>([]);
+  const [menuAddOns, setMenuAddOns] = useState<MenuAddOnCrossRef[]>([]);
   const [transaksi, setTransaksi] = useState<Transaksi[]>([]);
   const [pengeluaranKas, setPengeluaranKas] = useState<PengeluaranKas[]>([]);
   const [wasteLog, setWasteLog] = useState<WasteLog[]>([]);
@@ -277,6 +279,7 @@ export default function App() {
         setResepMenu([]);
         setAddOns([]);
         setResepAddOn([]);
+        setMenuAddOns([]);
         setTransaksi([]);
         setPengeluaranKas([]);
         setWasteLog([]);
@@ -319,6 +322,7 @@ export default function App() {
           resepMenuRes,
           addOnsRes,
           resepAddOnRes,
+          menuAddOnRes,
         ] = await Promise.all([
           supabase.from('profiles').select('*').eq('id', userId).maybeSingle(),
           supabase.from('menus').select('*').eq('user_id', userId).order('nama', { ascending: true }),
@@ -341,6 +345,7 @@ export default function App() {
           supabase.from('resep_menu').select('*').eq('user_id', userId),
           supabase.from('add_ons').select('*').eq('user_id', userId),
           supabase.from('resep_add_on').select('*').eq('user_id', userId),
+          supabase.from('menu_add_on_cross_ref').select('*').eq('user_id', userId),
         ]);
 
         if (profileRes.error) throw profileRes.error;
@@ -435,6 +440,9 @@ export default function App() {
         }
         if (!resepAddOnRes.error && resepAddOnRes.data) {
           setResepAddOn((resepAddOnRes.data as ResepAddOn[]).map(normalizeResepAddOn));
+        }
+        if (!menuAddOnRes.error && menuAddOnRes.data) {
+          setMenuAddOns(menuAddOnRes.data as MenuAddOnCrossRef[]);
         }
       } catch (err: unknown) {
         const msg = getErrorMessage(err, 'Gagal memuat data dari Supabase.');
@@ -660,6 +668,14 @@ export default function App() {
               ? { ...typedPayload, new: normalizeResepAddOn(typedPayload.new) }
               : typedPayload;
           setResepAddOn((prev) => mergeRealtimeRecord(prev, normalizedPayload, userId));
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'menu_add_on_cross_ref' },
+        (payload) => {
+          const typedPayload = payload as RealtimePostgresChangesPayload<MenuAddOnCrossRef>;
+          setMenuAddOns((prev) => mergeRealtimeRecord(prev, typedPayload, userId));
         }
       )
       .on(
@@ -891,6 +907,7 @@ export default function App() {
               resepMenu={resepMenu}
               addOns={addOns}
               resepAddOn={resepAddOn}
+              menuAddOns={menuAddOns}
               loading={dataLoading}
               onRefresh={() => fetchAllData(true)}
               onNotify={notify}
@@ -921,6 +938,7 @@ export default function App() {
               resepMenu={resepMenu}
               addOns={addOns}
               resepAddOn={resepAddOn}
+              menuAddOns={menuAddOns}
               transaksi={transaksi}
               pengeluaranKas={pengeluaranKas}
               wasteLog={wasteLog}

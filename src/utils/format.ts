@@ -5,6 +5,7 @@ import type {
   Karyawan,
   Kategori,
   LogStok,
+  MenuAddOnCrossRef,
   MenuItem,
   PengeluaranKas,
   Profile,
@@ -269,6 +270,7 @@ export function downloadJsonBackup(payload: {
   resep_menu?: ResepMenu[];
   add_ons?: AddOn[];
   resep_add_on?: ResepAddOn[];
+  menu_add_on_cross_ref?: MenuAddOnCrossRef[];
   transaksi: Transaksi[];
   pengeluaran_kas?: PengeluaranKas[];
   waste_log?: WasteLog[];
