@@ -24,6 +24,7 @@ function resolveSafeAnonKey(rawKey: unknown): string {
   return candidate || FALLBACK_SUPABASE_ANON_KEY;
 }
 
+export const APP_URL = 'https://dashboard.qilopos.web.id';
 export const SUPABASE_URL = resolveSafeSupabaseUrl(import.meta.env?.VITE_SUPABASE_URL);
 export const SUPABASE_ANON_KEY = resolveSafeAnonKey(import.meta.env?.VITE_SUPABASE_ANON_KEY);
 
