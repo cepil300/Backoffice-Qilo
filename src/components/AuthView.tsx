@@ -151,7 +151,7 @@ export function AuthView({ onAuthSuccess }: AuthViewProps) {
               Kendali Penjualan &amp; Stok Kedai dalam Satu Dasbor
             </h2>
             <p className="mt-3 text-sm text-white/85 leading-relaxed max-w-sm">
-              Pantau omzet harian, kelola harga menu, serta kontrol stok bahan baku secara real-time bersama kasir Android Anda.
+              Pantau omzet harian, kelola harga menu, serta kontrol stok bahan baku yang tersinkron ke cloud bersama kasir Android Anda.
             </p>
           </div>
         </div>

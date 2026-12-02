@@ -8,6 +8,7 @@ import {
   Loader2,
   PlusCircle,
   Receipt,
+  RefreshCw,
   Search,
   Trash2,
   TrendingUp,
@@ -69,7 +70,9 @@ interface DashboardPageProps {
   shiftKasir?: ShiftKasir[];
   holdOrders?: HoldOrder[];
   loading: boolean;
+  syncing?: boolean;
   onRefresh?: () => Promise<void>;
+  onManualRefresh?: () => Promise<void>;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
@@ -149,7 +152,9 @@ export function DashboardPage({
   shiftKasir = [],
   holdOrders = [],
   loading,
+  syncing = false,
   onRefresh,
+  onManualRefresh,
   onNotify,
 }: DashboardPageProps) {
   const [range, setRange] = useState<TimeRange>('7d');
@@ -900,11 +905,23 @@ export function DashboardPage({
             Dashboard &amp; Laporan Keuangan
           </h1>
           <p className="text-sm text-[#475569] mt-1">
-            Ringkasan omzet bersih, HPP, pengeluaran kas, waste, laba bersih, dan pesanan aktif real-time.
+            Ringkasan omzet bersih, HPP, pengeluaran kas, waste, laba bersih, dan pesanan aktif dari cloud.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 self-start md:self-auto">
+          {(onManualRefresh || onRefresh) && (
+            <button
+              type="button"
+              onClick={() => (onManualRefresh ? onManualRefresh() : onRefresh?.())}
+              disabled={syncing || loading}
+              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs sm:text-sm font-semibold text-[#0077AD] bg-white hover:bg-[#E8F7FE] border border-[#CBD9E6] rounded-xl transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+            >
+              <RefreshCw className={`w-4 h-4 text-[#00A2E8] ${syncing ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+          )}
+
           {userId && (
             <button
               type="button"
@@ -1316,7 +1333,7 @@ export function DashboardPage({
                           Belum ada transaksi ditemukan
                         </p>
                         <p className="text-xs text-[#64748B] mt-1 max-w-md mx-auto">
-                          Transaksi dari kasir Android Qilo POS akan muncul secara otomatis di sini saat pembayaran selesai.
+                          Transaksi dari kasir Android Qilo POS akan muncul di sini setelah disinkronkan dari cloud.
                         </p>
                       </td>
                     </tr>

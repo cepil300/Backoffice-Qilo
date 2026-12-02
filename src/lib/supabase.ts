@@ -28,6 +28,7 @@ export const APP_URL = 'https://dashboard.qilopos.web.id';
 export const SUPABASE_URL = resolveSafeSupabaseUrl(import.meta.env?.VITE_SUPABASE_URL);
 export const SUPABASE_ANON_KEY = resolveSafeAnonKey(import.meta.env?.VITE_SUPABASE_ANON_KEY);
 
+// Standard cloud pull/push client (tanpa Supabase Realtime listener/channel)
 export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   auth: {
     persistSession: true,
@@ -393,8 +394,9 @@ export async function adaptiveMutate(
     onConflict?: string;
     eq?: Record<string, unknown>;
     aliasOverrides?: Record<string, string>;
+    returning?: boolean;
   }
-): Promise<void> {
+): Promise<Record<string, unknown>[]> {
   const working = { ...payload };
   const aliases = { ...COLUMN_ALIAS_MAP, ...(options?.aliasOverrides ?? {}) };
   const maxAttempts = Math.max(40, Object.keys(payload).length * 2 + 5);
@@ -402,11 +404,13 @@ export async function adaptiveMutate(
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     let query;
     if (operation === 'insert') {
-      query = supabase.from(table).insert(working);
+      const base = supabase.from(table).insert(working);
+      query = options?.returning ? base.select('*') : base;
     } else if (operation === 'upsert') {
-      query = supabase
+      const base = supabase
         .from(table)
         .upsert(working, options?.onConflict ? { onConflict: options.onConflict } : undefined);
+      query = options?.returning ? base.select('*') : base;
     } else {
       let q = supabase.from(table).update(working);
       if (options?.eq) {
@@ -414,11 +418,11 @@ export async function adaptiveMutate(
           q = q.eq(k, v);
         }
       }
-      query = q;
+      query = options?.returning ? q.select('*') : q;
     }
 
-    const { error } = await query;
-    if (!error) return;
+    const { data, error } = await query;
+    if (!error) return Array.isArray(data) ? (data as Record<string, unknown>[]) : [];
 
     const missingCol = extractMissingColumn(error);
     if (missingCol && missingCol in working) {
@@ -429,7 +433,7 @@ export async function adaptiveMutate(
       if (fallbackCol && !(fallbackCol in working)) {
         working[fallbackCol] = val;
       }
-      if (Object.keys(working).length === 0) return;
+      if (Object.keys(working).length === 0) return [];
       continue;
     }
 
@@ -458,6 +462,59 @@ export async function adaptiveMutate(
   }
 
   throw new Error(`Gagal menyimpan data ke tabel ${table}: skema kolom tidak kompatibel.`);
+}
+
+export async function updateRecordExact(
+  table: string,
+  identity: { id?: string | null; cloud_id?: string | null; local_id?: number | null },
+  userId: string,
+  payload: Record<string, unknown>,
+  options?: { aliasOverrides?: Record<string, string> }
+): Promise<Record<string, unknown>> {
+  const matchers: Array<{ column: string; value: string | number }> = [];
+  if (identity.id) matchers.push({ column: 'id', value: identity.id });
+  if (identity.cloud_id && identity.cloud_id !== identity.id) {
+    matchers.push({ column: 'cloud_id', value: identity.cloud_id });
+  }
+  if (identity.local_id !== undefined && identity.local_id !== null) {
+    matchers.push({ column: 'local_id', value: identity.local_id });
+  }
+
+  for (const matcher of matchers) {
+    try {
+      const rows = await adaptiveMutate('update', table, payload, {
+        eq: { [matcher.column]: matcher.value, user_id: userId },
+        aliasOverrides: options?.aliasOverrides,
+        returning: true,
+      });
+      if (rows.length > 0) {
+        return rows[0];
+      }
+    } catch (err: unknown) {
+      const missingCol = extractMissingColumn(
+        err as { code?: string; message?: string; details?: string } | null
+      );
+      if (missingCol === matcher.column) {
+        continue;
+      }
+      if (missingCol === 'user_id') {
+        const rows = await adaptiveMutate('update', table, payload, {
+          eq: { [matcher.column]: matcher.value },
+          aliasOverrides: options?.aliasOverrides,
+          returning: true,
+        });
+        if (rows.length > 0) {
+          return rows[0];
+        }
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw new Error(
+    `Data pada tabel ${table} tidak ditemukan di cloud (mungkin sudah dihapus atau diubah dari perangkat lain). Silakan muat ulang data.`
+  );
 }
 
 export async function insertLogStok(params: {
@@ -515,35 +572,37 @@ export async function deleteRecord(
   record: { id?: string | null; cloud_id?: string | null; local_id?: number | null },
   userId: string
 ): Promise<void> {
+  const deleteBy = async (column: string, value: string | number, withUserId: boolean): Promise<boolean> => {
+    let q = supabase.from(table).delete().eq(column, value);
+    if (withUserId) {
+      q = q.eq('user_id', userId);
+    }
+    const { data, error } = await q.select('*');
+    if (error) {
+      const missingCol = extractMissingColumn(error);
+      if (missingCol === 'user_id' && withUserId) {
+        return deleteBy(column, value, false);
+      }
+      if (missingCol === column) {
+        return false;
+      }
+      throw toThrownError(error);
+    }
+    return Boolean(data && data.length > 0);
+  };
+
   if (record.id) {
-    const { data, error } = await supabase
-      .from(table)
-      .delete()
-      .eq('id', record.id)
-      .eq('user_id', userId)
-      .select('*');
-    if (error) throw toThrownError(error);
-    if (data && data.length > 0) return;
+    const deleted = await deleteBy('id', record.id, true);
+    if (deleted) return;
   }
 
   if (record.cloud_id) {
-    const { data, error } = await supabase
-      .from(table)
-      .delete()
-      .eq('cloud_id', record.cloud_id)
-      .eq('user_id', userId)
-      .select('*');
-    if (error && !extractMissingColumn(error)) throw toThrownError(error);
-    if (data && data.length > 0) return;
+    const deleted = await deleteBy('cloud_id', record.cloud_id, true);
+    if (deleted) return;
   }
 
   if (record.local_id !== undefined && record.local_id !== null) {
-    const { error } = await supabase
-      .from(table)
-      .delete()
-      .eq('local_id', record.local_id)
-      .eq('user_id', userId);
-    if (error && !extractMissingColumn(error)) throw toThrownError(error);
+    await deleteBy('local_id', record.local_id, true);
   }
 }
 
@@ -552,16 +611,28 @@ export async function deleteByForeignKeys(
   userId: string,
   conditions: Array<{ column: string; value: string | number | null | undefined }>
 ): Promise<void> {
-  for (const cond of conditions) {
-    if (cond.value === undefined || cond.value === null || cond.value === '') continue;
-    const { error } = await supabase
-      .from(table)
-      .delete()
-      .eq(cond.column, cond.value)
-      .eq('user_id', userId);
-    if (error && !extractMissingColumn(error)) {
+  const deleteCond = async (column: string, value: string | number, withUserId: boolean): Promise<void> => {
+    let q = supabase.from(table).delete().eq(column, value);
+    if (withUserId) {
+      q = q.eq('user_id', userId);
+    }
+    const { error } = await q;
+    if (error) {
+      const missingCol = extractMissingColumn(error);
+      if (missingCol === 'user_id' && withUserId) {
+        await deleteCond(column, value, false);
+        return;
+      }
+      if (missingCol === column) {
+        return;
+      }
       throw toThrownError(error);
     }
+  };
+
+  for (const cond of conditions) {
+    if (cond.value === undefined || cond.value === null || cond.value === '') continue;
+    await deleteCond(cond.column, cond.value, true);
   }
 }
 

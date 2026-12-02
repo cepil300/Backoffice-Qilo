@@ -8,6 +8,7 @@ import {
   Loader2,
   Package,
   Plus,
+  RefreshCw,
   Search,
   Trash2,
   X,
@@ -21,6 +22,7 @@ import {
   generateLocalId,
   getErrorMessage,
   sesuaikanStokBahan,
+  updateRecordExact,
   type BahanBaku,
   type LogStok,
   type MenuItem,
@@ -42,7 +44,9 @@ interface InventoryPageProps {
   menus?: MenuItem[];
   logStok?: LogStok[];
   loading: boolean;
+  syncing?: boolean;
   onRefresh: () => Promise<void>;
+  onManualRefresh?: () => Promise<void>;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
@@ -90,7 +94,9 @@ export function InventoryPage({
   menus = [],
   logStok = [],
   loading,
+  syncing = false,
   onRefresh,
+  onManualRefresh,
   onNotify,
 }: InventoryPageProps) {
   const [searchQuery, setSearchQuery] = useState('');
@@ -292,51 +298,60 @@ export function InventoryPage({
     try {
       const existingItem = form.id ? bahanBaku.find((b) => b.id === form.id) : undefined;
       const cloudId = form.cloud_id || existingItem?.cloud_id || form.id || generateCloudId();
-      const localId = form.local_id || existingItem?.local_id || generateLocalId();
+      const localId = form.local_id ?? existingItem?.local_id ?? generateLocalId();
       const targetId = form.id ?? cloudId;
       const nowIso = new Date().toISOString();
 
-      if (form.id && existingItem && stok !== Number(existingItem.stok ?? 0)) {
-        const delta = stok - Number(existingItem.stok ?? 0);
-        await adaptiveMutate(
-          'update',
+      if (form.id) {
+        const stockChanged =
+          Boolean(existingItem) && stok !== Number(existingItem?.stok ?? 0);
+
+        const updatePayload: Record<string, unknown> = {
+          cloud_id: cloudId,
+          local_id: localId,
+          nama,
+          satuan,
+          harga_modal_satuan: hargaModal,
+          updated_at: nowIso,
+        };
+        if (!stockChanged) {
+          updatePayload.stok = stok;
+        }
+
+        const updatedRow = await updateRecordExact(
           'bahan_baku',
           {
-            cloud_id: cloudId,
-            local_id: localId,
-            nama,
-            satuan,
-            harga_modal_satuan: hargaModal,
-            updated_at: nowIso,
+            id: form.id,
+            cloud_id: existingItem?.cloud_id ?? form.cloud_id,
+            local_id: existingItem?.local_id ?? form.local_id,
           },
-          { eq: { id: form.id, user_id: userId } }
+          userId,
+          updatePayload
         );
 
-        await sesuaikanStokBahan({
-          userId,
-          bahanId: form.id,
-          delta,
-          hargaModalBaru: hargaModal,
-          cloudId: generateCloudId(),
-          keterangan: `Penyesuaian stok "${nama}" dari Web Backoffice`,
-        });
+        if (stockChanged && existingItem) {
+          const delta = stok - Number(existingItem.stok ?? 0);
+          await sesuaikanStokBahan({
+            userId,
+            bahanId: String(updatedRow.id || form.id),
+            delta,
+            hargaModalBaru: hargaModal,
+            cloudId: generateCloudId(),
+            keterangan: `Penyesuaian stok "${nama}" dari Web Backoffice`,
+          });
+        }
       } else {
-        await adaptiveMutate(
-          'upsert',
-          'bahan_baku',
-          {
-            id: targetId,
-            cloud_id: cloudId,
-            local_id: localId,
-            user_id: userId,
-            nama,
-            satuan,
-            stok,
-            harga_modal_satuan: hargaModal,
-            updated_at: nowIso,
-          },
-          { onConflict: 'id' }
-        );
+        await adaptiveMutate('insert', 'bahan_baku', {
+          id: targetId,
+          cloud_id: cloudId,
+          local_id: localId,
+          user_id: userId,
+          nama,
+          satuan,
+          stok,
+          harga_modal_satuan: hargaModal,
+          updated_at: nowIso,
+        });
       }
 
       await onRefresh();
@@ -464,6 +479,16 @@ export function InventoryPage({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 self-start lg:self-auto">
+          <button
+            type="button"
+            onClick={() => (onManualRefresh ? onManualRefresh() : onRefresh())}
+            disabled={syncing || loading}
+            className="inline-flex items-center gap-2 px-3.5 py-2.5 bg-white hover:bg-[#E8F7FE] text-[#0077AD] border border-[#CBD9E6] text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap disabled:opacity-60"
+          >
+            <RefreshCw className={`w-4 h-4 text-[#00A2E8] ${syncing ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+
           <button
             type="button"
             onClick={handleExportStockCsv}
@@ -694,7 +719,7 @@ export function InventoryPage({
         </div>
       </div>
 
-      {/* Real-time Stock Movement Log */}
+      {/* Stock Movement Log */}
       {recentLogs.length > 0 && (
         <section className="bg-white border border-[#DCE7F0] rounded-2xl overflow-hidden">
           <div className="px-5 py-4 border-b border-[#E6EEF5] flex flex-wrap items-center justify-between gap-3">
@@ -702,10 +727,10 @@ export function InventoryPage({
               <History className="w-4 h-4 text-[#00A2E8]" />
               <div>
                 <h2 className="text-sm font-semibold text-[#0F172A]">
-                  Log Pergerakan Stok Real-Time
+                  Log Pergerakan Stok
                 </h2>
                 <p className="text-xs text-[#64748B]">
-                  Catatan otomatis pemakaian resep kasir, kulakan, &amp; pengembalian void ({logStok.length} riwayat)
+                  Catatan pemakaian resep kasir, kulakan, &amp; pengembalian void ({logStok.length} riwayat)
                 </p>
               </div>
             </div>

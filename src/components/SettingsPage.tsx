@@ -25,6 +25,7 @@ import {
   generateLocalId,
   getErrorMessage,
   supabase,
+  updateRecordExact,
   type AddOn,
   type BahanBaku,
   type HoldOrder,
@@ -318,13 +319,27 @@ export function SettingsPage({
     try {
       const nowIso = new Date().toISOString();
       const cloudId = empForm.cloud_id || empForm.id || generateCloudId();
-      const localId = empForm.local_id || generateLocalId();
+      const localId = empForm.local_id ?? generateLocalId();
       const targetId = empForm.id ?? cloudId;
 
-      await adaptiveMutate(
-        'upsert',
-        'karyawan',
-        {
+      if (empForm.id) {
+        await updateRecordExact(
+          'karyawan',
+          { id: empForm.id, cloud_id: empForm.cloud_id, local_id: empForm.local_id },
+          userId,
+          {
+            cloud_id: cloudId,
+            local_id: localId,
+            nama,
+            peran: empForm.peran,
+            pin,
+            aktif: empForm.aktif,
+            is_active: empForm.aktif,
+            updated_at: nowIso,
+          }
+        );
+      } else {
+        await adaptiveMutate('insert', 'karyawan', {
           id: targetId,
           cloud_id: cloudId,
           local_id: localId,
@@ -335,9 +350,8 @@ export function SettingsPage({
           aktif: empForm.aktif,
           is_active: empForm.aktif,
           updated_at: nowIso,
-        },
-        { onConflict: 'id' }
-      );
+        });
+      }
 
       await onProfileUpdated();
       setEmpModalOpen(false);

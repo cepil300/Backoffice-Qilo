@@ -8,6 +8,7 @@ import {
   Layers,
   Loader2,
   Plus,
+  RefreshCw,
   Search,
   Sparkles,
   Trash2,
@@ -22,6 +23,7 @@ import {
   generateLocalId,
   getErrorMessage,
   sesuaikanStokMenu,
+  updateRecordExact,
   type AddOn,
   type BahanBaku,
   type Kategori,
@@ -43,7 +45,9 @@ interface MenuPageProps {
   resepAddOn?: ResepAddOn[];
   menuAddOns?: MenuAddOnCrossRef[];
   loading: boolean;
+  syncing?: boolean;
   onRefresh: () => Promise<void>;
+  onManualRefresh?: () => Promise<void>;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
@@ -94,7 +98,9 @@ export function MenuPage({
   resepAddOn = [],
   menuAddOns = [],
   loading,
+  syncing = false,
   onRefresh,
+  onManualRefresh,
   onNotify,
 }: MenuPageProps) {
   const [searchQuery, setSearchQuery] = useState('');
@@ -236,6 +242,7 @@ export function MenuPage({
     const linkedRefs = menuAddOns.filter(
       (ref) =>
         ref.menu_id === menu.id ||
+        (Boolean(menu.cloud_id) && ref.menu_id === menu.cloud_id) ||
         (menu.local_id !== null &&
           menu.local_id !== undefined &&
           ref.menu_local_id === menu.local_id)
@@ -244,7 +251,7 @@ export function MenuPage({
       .map((ref) => {
         const matchedAo = addOns.find(
           (ao) =>
-            (ref.add_on_id && ao.id === ref.add_on_id) ||
+            (ref.add_on_id && (ao.id === ref.add_on_id || ao.cloud_id === ref.add_on_id)) ||
             (ref.add_on_local_id !== null &&
               ref.add_on_local_id !== undefined &&
               ao.local_id === ref.add_on_local_id)
@@ -334,53 +341,74 @@ export function MenuPage({
     try {
       const existingMenu = form.id ? menus.find((m) => m.id === form.id) : undefined;
       const cloudId = form.cloud_id || existingMenu?.cloud_id || form.id || generateCloudId();
-      const localId = form.local_id || existingMenu?.local_id || generateLocalId();
-      const targetId = form.id ?? cloudId;
+      const localId = form.local_id ?? existingMenu?.local_id ?? generateLocalId();
+      let targetId = form.id ?? cloudId;
+      let resolvedCloudId = cloudId;
+      let resolvedLocalId = localId;
+
       const matchedKategori = kategoriList.find(
         (k) => k.nama.trim().toLowerCase() === kategori.toLowerCase()
       );
       const nowIso = new Date().toISOString();
+      const uniqueAddonIds = Array.from(new Set(selectedAddonIds));
+      const hasAddOn = uniqueAddonIds.length > 0;
 
-      const hasAddOn = selectedAddonIds.length > 0;
+      if (form.id) {
+        const stockChangedOnProdukJadi =
+          Boolean(existingMenu) &&
+          form.is_produk_jadi &&
+          Boolean(existingMenu?.is_produk_jadi) &&
+          stokLangsung !== Number(existingMenu?.stok_langsung ?? 0);
 
-      if (
-        form.id &&
-        existingMenu &&
-        form.is_produk_jadi &&
-        existingMenu.is_produk_jadi &&
-        stokLangsung !== Number(existingMenu.stok_langsung ?? 0)
-      ) {
-        const delta = stokLangsung - Number(existingMenu.stok_langsung ?? 0);
-        await adaptiveMutate(
-          'update',
+        const updatePayload: Record<string, unknown> = {
+          cloud_id: cloudId,
+          local_id: localId,
+          nama,
+          kategori,
+          kategori_id: matchedKategori?.id ?? null,
+          kategori_local_id: matchedKategori?.local_id ?? null,
+          harga_jual: hargaJual,
+          hpp,
+          pakai_resep: !form.is_produk_jadi,
+          has_add_on: hasAddOn,
+          is_produk_jadi: form.is_produk_jadi,
+          updated_at: nowIso,
+        };
+
+        if (!stockChangedOnProdukJadi) {
+          updatePayload.stok_langsung = stokLangsung;
+        }
+
+        const updatedRow = await updateRecordExact(
           'menus',
           {
-            cloud_id: cloudId,
-            local_id: localId,
-            nama,
-            kategori,
-            kategori_id: matchedKategori?.id ?? null,
-            kategori_local_id: matchedKategori?.local_id ?? null,
-            harga_jual: hargaJual,
-            hpp,
-            pakai_resep: !form.is_produk_jadi,
-            has_add_on: hasAddOn,
-            is_produk_jadi: form.is_produk_jadi,
-            updated_at: nowIso,
+            id: form.id,
+            cloud_id: existingMenu?.cloud_id ?? form.cloud_id,
+            local_id: existingMenu?.local_id ?? form.local_id,
           },
-          { eq: { id: form.id, user_id: userId } }
+          userId,
+          updatePayload
         );
 
-        await sesuaikanStokMenu({
-          userId,
-          menuId: form.id,
-          delta,
-          cloudId: generateCloudId(),
-          keterangan: `Penyesuaian stok menu "${nama}" dari Web Backoffice`,
-        });
+        targetId = String(updatedRow.id || form.id);
+        resolvedCloudId = String(updatedRow.cloud_id || cloudId);
+        if (updatedRow.local_id !== undefined && updatedRow.local_id !== null) {
+          resolvedLocalId = Number(updatedRow.local_id);
+        }
+
+        if (stockChangedOnProdukJadi && existingMenu) {
+          const delta = stokLangsung - Number(existingMenu.stok_langsung ?? 0);
+          await sesuaikanStokMenu({
+            userId,
+            menuId: targetId,
+            delta,
+            cloudId: generateCloudId(),
+            keterangan: `Penyesuaian stok menu "${nama}" dari Web Backoffice`,
+          });
+        }
       } else {
-        await adaptiveMutate(
-          'upsert',
+        const insertedRows = await adaptiveMutate(
+          'insert',
           'menus',
           {
             id: targetId,
@@ -399,20 +427,35 @@ export function MenuPage({
             stok_langsung: stokLangsung,
             updated_at: nowIso,
           },
-          { onConflict: 'id' }
+          { returning: true }
         );
+        if (insertedRows[0]?.id) {
+          targetId = String(insertedRows[0].id);
+        }
+        if (insertedRows[0]?.cloud_id) {
+          resolvedCloudId = String(insertedRows[0].cloud_id);
+        }
+        if (insertedRows[0]?.local_id !== undefined && insertedRows[0]?.local_id !== null) {
+          resolvedLocalId = Number(insertedRows[0].local_id);
+        }
       }
 
       // Clean up old resep_menu rows (both on update and if switched to Produk Jadi)
       const oldRecipes = resepMenu.filter(
-        (r) => r.menu_id === targetId || (localId && r.menu_local_id === localId)
+        (r) =>
+          r.menu_id === targetId ||
+          r.menu_id === resolvedCloudId ||
+          (resolvedLocalId && r.menu_local_id === resolvedLocalId)
       );
       for (const oldR of oldRecipes) {
         await deleteRecord('resep_menu', oldR, userId);
       }
       await deleteByForeignKeys('resep_menu', userId, [
         { column: 'menu_id', value: targetId },
-        { column: 'menu_local_id', value: localId },
+        ...(resolvedCloudId !== targetId
+          ? [{ column: 'menu_id', value: resolvedCloudId }]
+          : []),
+        { column: 'menu_local_id', value: resolvedLocalId },
       ]);
 
       // Insert new resep_menu rows when menu is Racikan Resep
@@ -430,7 +473,7 @@ export function MenuPage({
             local_id: generateLocalId(),
             user_id: userId,
             menu_id: targetId,
-            menu_local_id: localId,
+            menu_local_id: resolvedLocalId,
             bahan_id: bahan.id,
             bahan_baku_id: bahan.id,
             bahan_local_id: bahan.local_id ?? null,
@@ -442,37 +485,43 @@ export function MenuPage({
 
       // Clean up old menu_add_on_cross_ref rows and insert selected Add-Ons
       const oldCrossRefs = menuAddOns.filter(
-        (ref) => ref.menu_id === targetId || (localId && ref.menu_local_id === localId)
+        (ref) =>
+          ref.menu_id === targetId ||
+          ref.menu_id === resolvedCloudId ||
+          (resolvedLocalId && ref.menu_local_id === resolvedLocalId)
       );
       for (const oldRef of oldCrossRefs) {
         await deleteRecord('menu_add_on_cross_ref', oldRef, userId);
       }
       await deleteByForeignKeys('menu_add_on_cross_ref', userId, [
         { column: 'menu_id', value: targetId },
-        { column: 'menu_local_id', value: localId },
+        ...(resolvedCloudId !== targetId
+          ? [{ column: 'menu_id', value: resolvedCloudId }]
+          : []),
+        { column: 'menu_local_id', value: resolvedLocalId },
       ]);
 
-      for (const addonId of selectedAddonIds) {
+      for (const addonId of uniqueAddonIds) {
         const addon = addOns.find((a) => a.id === addonId);
         if (!addon) continue;
 
         let addonLocalId = addon.local_id ?? null;
         if (addonLocalId === null) {
           addonLocalId = generateLocalId();
-          await adaptiveMutate(
-            'update',
-            'add_ons',
-            { local_id: addonLocalId, updated_at: nowIso },
-            { eq: { id: addon.id, user_id: userId } }
-          );
+          await updateRecordExact('add_ons', addon, userId, {
+            local_id: addonLocalId,
+            updated_at: nowIso,
+          });
         }
 
         const refCloudId = generateCloudId();
         await adaptiveMutate('insert', 'menu_add_on_cross_ref', {
           id: refCloudId,
+          cloud_id: refCloudId,
+          local_id: generateLocalId(),
           user_id: userId,
           menu_id: targetId,
-          menu_local_id: localId,
+          menu_local_id: resolvedLocalId,
           add_on_id: addon.id,
           add_on_local_id: addonLocalId,
           updated_at: nowIso,
@@ -662,13 +711,23 @@ export function MenuPage({
     try {
       const nowIso = new Date().toISOString();
       const aoCloudId = editingAddon?.cloud_id || editingAddon?.id || generateCloudId();
-      const targetId = editingAddon?.id ?? aoCloudId;
-      const localId = editingAddon?.local_id ?? generateLocalId();
+      let targetId = editingAddon?.id ?? aoCloudId;
+      let localId = editingAddon?.local_id ?? generateLocalId();
 
-      await adaptiveMutate(
-        'upsert',
-        'add_ons',
-        {
+      if (editingAddon) {
+        const updatedAddon = await updateRecordExact('add_ons', editingAddon, userId, {
+          cloud_id: aoCloudId,
+          local_id: localId,
+          nama,
+          harga_tambahan: hargaTambahan,
+          updated_at: nowIso,
+        });
+        targetId = String(updatedAddon.id || targetId);
+        if (updatedAddon.local_id !== undefined && updatedAddon.local_id !== null) {
+          localId = Number(updatedAddon.local_id);
+        }
+      } else {
+        await adaptiveMutate('insert', 'add_ons', {
           id: targetId,
           cloud_id: aoCloudId,
           local_id: localId,
@@ -676,9 +735,8 @@ export function MenuPage({
           nama,
           harga_tambahan: hargaTambahan,
           updated_at: nowIso,
-        },
-        { onConflict: 'id' }
-      );
+        });
+      }
 
       const oldAoRecipes = resepAddOn.filter(
         (ra) => ra.add_on_id === targetId || (localId && ra.add_on_local_id === localId)
@@ -848,6 +906,16 @@ export function MenuPage({
         <div className="flex flex-wrap items-center gap-2.5 self-start lg:self-auto">
           <button
             type="button"
+            onClick={() => (onManualRefresh ? onManualRefresh() : onRefresh())}
+            disabled={syncing || loading}
+            className="inline-flex items-center gap-2 px-3.5 py-2.5 bg-white hover:bg-[#E8F7FE] text-[#0077AD] border border-[#CBD9E6] text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap disabled:opacity-60"
+          >
+            <RefreshCw className={`w-4 h-4 text-[#00A2E8] ${syncing ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+
+          <button
+            type="button"
             onClick={openCategoryModal}
             className="inline-flex items-center gap-2 px-3.5 py-2.5 bg-white hover:bg-[#E8F7FE] text-[#0077AD] border border-[#CBD9E6] text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap"
           >
@@ -1004,7 +1072,10 @@ export function MenuPage({
                   const addonCount = menuAddOns.filter(
                     (ref) =>
                       ref.menu_id === menu.id ||
-                      (menu.local_id && ref.menu_local_id === menu.local_id)
+                      (Boolean(menu.cloud_id) && ref.menu_id === menu.cloud_id) ||
+                      (menu.local_id !== null &&
+                        menu.local_id !== undefined &&
+                        ref.menu_local_id === menu.local_id)
                   ).length;
 
                   return (
