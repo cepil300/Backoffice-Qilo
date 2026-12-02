@@ -62,7 +62,7 @@ export interface Profile {
   alamat_toko?: string | null;
   telepon_toko?: string | null;
   footer_struk?: string | null;
-  lebar_kertas_struk?: string | null;
+  lebar_kertas_struk?: string | number | null;
   tampilkan_logo?: boolean | null;
   tampilkan_tagline?: boolean | null;
   tampilkan_alamat?: boolean | null;
@@ -114,9 +114,11 @@ export interface MenuItem {
   kategori_local_id?: number | null;
   harga_jual: number;
   hpp: number;
+  harga_modal?: number | null;
   pakai_resep?: boolean | null;
   is_produk_jadi: boolean;
   stok_langsung: number;
+  stok?: number | null;
   updated_at: string | null;
 }
 
@@ -129,6 +131,7 @@ export interface BahanBaku {
   satuan: string;
   stok: number;
   harga_modal_satuan: number;
+  harga_beli_per_satuan?: number | null;
   updated_at: string | null;
 }
 
@@ -142,6 +145,7 @@ export interface ResepMenu {
   bahan_id?: string | null;
   bahan_baku_id?: string | null;
   bahan_local_id?: number | null;
+  bahan_baku_local_id?: number | null;
   jumlah?: number | null;
   jumlah_pakai?: number | null;
   takaran?: number | null;
@@ -169,6 +173,7 @@ export interface ResepAddOn {
   bahan_id?: string | null;
   bahan_baku_id?: string | null;
   bahan_local_id?: number | null;
+  bahan_baku_local_id?: number | null;
   jumlah?: number | null;
   jumlah_pakai?: number | null;
   takaran?: number | null;
@@ -182,13 +187,17 @@ export interface Transaksi {
   user_id: string;
   nomor_struk: string;
   tanggal: number;
+  waktu?: number | null;
   subtotal?: number | null;
   diskon?: number | null;
   pajak?: number | null;
   service?: number | null;
+  service_charge?: number | null;
   total_bayar: number;
   total_hpp: number;
+  total_modal?: number | null;
   metode_bayar: string;
+  metode_pembayaran?: string | null;
   nama_kasir: string;
   nama_pelanggan?: string | null;
   is_void?: boolean | null;
@@ -205,6 +214,8 @@ export interface ShiftKasir {
   nama_kasir?: string | null;
   modal_awal?: number | null;
   total_penjualan?: number | null;
+  total_penjualan_tunai?: number | null;
+  total_penjualan_non_tunai?: number | null;
   selisih_kas?: number | null;
   catatan?: string | null;
   status?: string | null;
@@ -221,6 +232,7 @@ export interface LogStok {
   user_id: string;
   bahan_id?: string | null;
   bahan_local_id?: number | null;
+  bahan_baku_local_id?: number | null;
   menu_id?: string | null;
   menu_local_id?: number | null;
   nama_item?: string | null;
@@ -284,6 +296,7 @@ export interface WasteLog {
   user_id: string;
   bahan_id?: string | null;
   bahan_local_id?: number | null;
+  bahan_baku_local_id?: number | null;
   menu_id?: string | null;
   menu_local_id?: number | null;
   nama_item?: string | null;
@@ -291,8 +304,10 @@ export interface WasteLog {
   jumlah?: number | null;
   qty?: number | null;
   total_kerugian?: number | null;
+  nilai_kerugian?: number | null;
   estimasi_kerugian?: number | null;
   keterangan?: string | null;
+  alasan?: string | null;
   catatan?: string | null;
   oleh?: string | null;
   waktu?: number | string | null;
@@ -308,22 +323,51 @@ const COLUMN_ALIAS_MAP: Record<string, string> = {
   oleh: 'nama_kasir',
   aktif: 'is_active',
   bahan_id: 'bahan_baku_id',
+  bahan_local_id: 'bahan_baku_local_id',
   jumlah_pakai: 'takaran',
   takaran: 'jumlah',
   harga: 'harga_tambahan',
+  harga_modal_satuan: 'harga_beli_per_satuan',
+  hpp: 'harga_modal',
+  stok_langsung: 'stok',
   pin_owner: 'owner_pin',
   perubahan: 'jumlah_perubahan',
   keterangan: 'catatan',
-  total_kerugian: 'estimasi_kerugian',
+  total_kerugian: 'nilai_kerugian',
+  nilai_kerugian: 'estimasi_kerugian',
 };
 
-function extractMissingColumn(error: { code?: string; message?: string } | null): string | null {
+export function getErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === 'object' && err !== null) {
+    const obj = err as { message?: unknown; details?: unknown; hint?: unknown };
+    if (typeof obj.message === 'string' && obj.message.trim()) {
+      const details =
+        typeof obj.details === 'string' && obj.details.trim() ? ` (${obj.details.trim()})` : '';
+      return `${obj.message.trim()}${details}`;
+    }
+  }
+  if (typeof err === 'string' && err.trim()) return err.trim();
+  return fallback;
+}
+
+function toThrownError(error: { code?: string; message?: string; details?: string; hint?: string }): Error {
+  const msg = getErrorMessage(error, 'Terjadi kesalahan pada database.');
+  return Object.assign(new Error(msg), error);
+}
+
+function extractMissingColumn(error: { code?: string; message?: string; details?: string } | null): string | null {
   if (!error) return null;
-  const msg = error.message || '';
-  const pgrstMatch = msg.match(/Could not find the '([^']+)' column/i);
-  if (pgrstMatch) return pgrstMatch[1];
-  const pgMatch = msg.match(/column (?:[a-zA-Z0-9_]+\.)?"?([a-zA-Z0-9_]+)"? does not exist/i);
-  if (pgMatch) return pgMatch[1];
+  const sources = [error.message || '', error.details || ''];
+  for (const msg of sources) {
+    if (!msg) continue;
+    const pgrstMatch = msg.match(/Could not find the '([^']+)' column/i);
+    if (pgrstMatch) return pgrstMatch[1];
+    const pgMatch = msg.match(
+      /column (?:[a-zA-Z0-9_]+\.)?"?([a-zA-Z0-9_]+)"?(?:\s+of relation\s+"?[a-zA-Z0-9_.]+"?)?\s+does not exist/i
+    );
+    if (pgMatch) return pgMatch[1];
+  }
   return null;
 }
 
@@ -339,8 +383,9 @@ export async function adaptiveMutate(
 ): Promise<void> {
   const working = { ...payload };
   const aliases = { ...COLUMN_ALIAS_MAP, ...(options?.aliasOverrides ?? {}) };
+  const maxAttempts = Math.max(40, Object.keys(payload).length * 2 + 5);
 
-  for (let attempt = 0; attempt < 12; attempt++) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     let query;
     if (operation === 'insert') {
       query = supabase.from(table).insert(working);
@@ -362,17 +407,40 @@ export async function adaptiveMutate(
     if (!error) return;
 
     const missingCol = extractMissingColumn(error);
-    if (!missingCol || !(missingCol in working)) {
-      throw error;
+    if (missingCol && missingCol in working) {
+      const val = working[missingCol];
+      delete working[missingCol];
+
+      const fallbackCol = aliases[missingCol];
+      if (fallbackCol && !(fallbackCol in working)) {
+        working[fallbackCol] = val;
+      }
+      if (Object.keys(working).length === 0) return;
+      continue;
     }
 
-    const val = working[missingCol];
-    delete working[missingCol];
-
-    const fallbackCol = aliases[missingCol];
-    if (fallbackCol && !(fallbackCol in working)) {
-      working[fallbackCol] = val;
+    if (error.code === '22P02' && error.message) {
+      const intMatch = error.message.match(/invalid input syntax for type (?:integer|bigint|smallint):\s*"([^"]+)"/i);
+      if (intMatch) {
+        const badLiteral = intMatch[1];
+        let recovered = false;
+        for (const [key, val] of Object.entries(working)) {
+          if (typeof val === 'string' && val === badLiteral) {
+            const digitsMatch = val.match(/^-?\d+(?:\.\d+)?/);
+            if (digitsMatch) {
+              working[key] = Math.round(Number(digitsMatch[0]));
+              recovered = true;
+            }
+          } else if (typeof val === 'number' && String(val) === badLiteral && !Number.isInteger(val)) {
+            working[key] = Math.round(val);
+            recovered = true;
+          }
+        }
+        if (recovered) continue;
+      }
     }
+
+    throw toThrownError(error);
   }
 
   throw new Error(`Gagal menyimpan data ke tabel ${table}: skema kolom tidak kompatibel.`);
@@ -422,7 +490,7 @@ export async function insertLogStok(params: {
       keterangan: params.keterangan ?? 'Penyesuaian stok dari Web Backoffice',
       updated_at: nowIso,
     },
-    { aliasOverrides: { keterangan: 'catatan' } }
+    { aliasOverrides: { keterangan: 'catatan', bahan_local_id: 'bahan_baku_local_id' } }
   );
 
   return { cloudId, localId };
@@ -440,7 +508,7 @@ export async function deleteRecord(
       .eq('id', record.id)
       .eq('user_id', userId)
       .select('*');
-    if (error) throw error;
+    if (error) throw toThrownError(error);
     if (data && data.length > 0) return;
   }
 
@@ -451,7 +519,7 @@ export async function deleteRecord(
       .eq('cloud_id', record.cloud_id)
       .eq('user_id', userId)
       .select('*');
-    if (error && !extractMissingColumn(error)) throw error;
+    if (error && !extractMissingColumn(error)) throw toThrownError(error);
     if (data && data.length > 0) return;
   }
 
@@ -461,7 +529,7 @@ export async function deleteRecord(
       .delete()
       .eq('local_id', record.local_id)
       .eq('user_id', userId);
-    if (error && !extractMissingColumn(error)) throw error;
+    if (error && !extractMissingColumn(error)) throw toThrownError(error);
   }
 }
 
@@ -478,7 +546,7 @@ export async function deleteByForeignKeys(
       .eq(cond.column, cond.value)
       .eq('user_id', userId);
     if (error && !extractMissingColumn(error)) {
-      throw error;
+      throw toThrownError(error);
     }
   }
 }
@@ -501,7 +569,29 @@ export async function sesuaikanStokBahan(params: AdjustBahanStockParams): Promis
   const cloudId = params.cloudId ?? generateCloudId();
   const keterangan = params.keterangan ?? 'Penyesuaian stok dari Web Backoffice';
 
+  const { data: currentRow, error: readErr } = await supabase
+    .from('bahan_baku')
+    .select('*')
+    .eq('id', params.bahanId)
+    .eq('user_id', params.userId)
+    .single();
+  if (readErr) throw toThrownError(readErr);
+
+  const typedRow = currentRow as BahanBaku;
+  const currentStock = Number(typedRow?.stok ?? 0);
+  const nextStock = currentStock + params.delta;
+  const localId = typedRow?.local_id ?? null;
+
   const rpcCandidates: Array<Record<string, unknown>> = [
+    ...(localId !== null
+      ? [
+          {
+            p_user_id: params.userId,
+            p_local_id: localId,
+            p_delta: params.delta,
+          },
+        ]
+      : []),
     {
       p_bahan_id: params.bahanId,
       p_user_id: params.userId,
@@ -528,58 +618,53 @@ export async function sesuaikanStokBahan(params: AdjustBahanStockParams): Promis
     },
   ];
 
-  let lastNotFoundError: unknown = null;
+  let usedFallback = true;
 
   for (const args of rpcCandidates) {
     const { error } = await supabase.rpc('sesuaikan_stok_bahan', args);
     if (!error) {
-      return { cloudId, usedFallback: false };
+      usedFallback = false;
+      break;
     }
     const isSignatureMismatch =
       error.code === 'PGRST202' ||
       error.message?.toLowerCase().includes('could not find the function');
     if (!isSignatureMismatch) {
-      throw error;
+      throw toThrownError(error);
     }
-    lastNotFoundError = error;
   }
 
-  console.warn(
-    '[Qilo Backoffice] RPC sesuaikan_stok_bahan tidak ditemukan di schema cache, menjalankan fallback kondisional.',
-    lastNotFoundError
-  );
+  if (usedFallback) {
+    const updatePayload: Record<string, unknown> = {
+      stok: nextStock,
+      cloud_id: typedRow?.cloud_id ?? params.bahanId,
+      local_id: localId ?? generateLocalId(),
+      updated_at: new Date().toISOString(),
+    };
+    if (params.hargaModalBaru !== undefined && Number.isFinite(params.hargaModalBaru)) {
+      updatePayload.harga_modal_satuan = Math.round(params.hargaModalBaru);
+    }
 
-  const { data: currentRow, error: readErr } = await supabase
-    .from('bahan_baku')
-    .select('*')
-    .eq('id', params.bahanId)
-    .eq('user_id', params.userId)
-    .single();
-  if (readErr) throw readErr;
-
-  const typedRow = currentRow as BahanBaku;
-  const currentStock = Number(typedRow?.stok ?? 0);
-  const nextStock = currentStock + params.delta;
-
-  const updatePayload: Record<string, unknown> = {
-    stok: nextStock,
-    cloud_id: typedRow?.cloud_id ?? params.bahanId,
-    local_id: typedRow?.local_id ?? generateLocalId(),
-    updated_at: new Date().toISOString(),
-  };
-  if (params.hargaModalBaru !== undefined && Number.isFinite(params.hargaModalBaru)) {
-    updatePayload.harga_modal_satuan = Math.round(params.hargaModalBaru);
+    await adaptiveMutate('update', 'bahan_baku', updatePayload, {
+      eq: { id: params.bahanId, user_id: params.userId },
+    });
+  } else if (params.hargaModalBaru !== undefined && Number.isFinite(params.hargaModalBaru)) {
+    await adaptiveMutate(
+      'update',
+      'bahan_baku',
+      {
+        harga_modal_satuan: Math.round(params.hargaModalBaru),
+        updated_at: new Date().toISOString(),
+      },
+      { eq: { id: params.bahanId, user_id: params.userId } }
+    );
   }
 
-  await adaptiveMutate('update', 'bahan_baku', updatePayload, {
-    eq: { id: params.bahanId, user_id: params.userId },
-  });
-
-  if (!params.skipLog) {
+  if (!params.skipLog && (usedFallback || localId !== null)) {
     await insertLogStok({
       userId: params.userId,
       bahanId: params.bahanId,
-      bahanLocalId: typedRow?.local_id ?? null,
+      bahanLocalId: localId,
       namaItem: typedRow?.nama ?? 'Bahan Baku',
       satuan: typedRow?.satuan ?? null,
       jenisAktivitas:
@@ -593,7 +678,7 @@ export async function sesuaikanStokBahan(params: AdjustBahanStockParams): Promis
     });
   }
 
-  return { cloudId, usedFallback: true };
+  return { cloudId, usedFallback };
 }
 
 export interface AdjustMenuStockParams {
@@ -613,7 +698,29 @@ export async function sesuaikanStokMenu(params: AdjustMenuStockParams): Promise<
   const cloudId = params.cloudId ?? generateCloudId();
   const keterangan = params.keterangan ?? 'Penyesuaian stok produk jadi dari Web Backoffice';
 
+  const { data: currentRow, error: readErr } = await supabase
+    .from('menus')
+    .select('*')
+    .eq('id', params.menuId)
+    .eq('user_id', params.userId)
+    .single();
+  if (readErr) throw toThrownError(readErr);
+
+  const typedRow = currentRow as MenuItem;
+  const currentStock = Number(typedRow?.stok_langsung ?? typedRow?.stok ?? 0);
+  const nextStock = currentStock + params.delta;
+  const localId = typedRow?.local_id ?? null;
+
   const rpcCandidates: Array<Record<string, unknown>> = [
+    ...(localId !== null
+      ? [
+          {
+            p_user_id: params.userId,
+            p_local_id: localId,
+            p_delta: params.delta,
+          },
+        ]
+      : []),
     {
       p_menu_id: params.menuId,
       p_user_id: params.userId,
@@ -638,56 +745,41 @@ export async function sesuaikanStokMenu(params: AdjustMenuStockParams): Promise<
     },
   ];
 
-  let lastNotFoundError: unknown = null;
+  let usedFallback = true;
 
   for (const args of rpcCandidates) {
     const { error } = await supabase.rpc('sesuaikan_stok_menu', args);
     if (!error) {
-      return { cloudId, usedFallback: false };
+      usedFallback = false;
+      break;
     }
     const isSignatureMismatch =
       error.code === 'PGRST202' ||
       error.message?.toLowerCase().includes('could not find the function');
     if (!isSignatureMismatch) {
-      throw error;
+      throw toThrownError(error);
     }
-    lastNotFoundError = error;
   }
 
-  console.warn(
-    '[Qilo Backoffice] RPC sesuaikan_stok_menu tidak ditemukan di schema cache, menjalankan fallback kondisional.',
-    lastNotFoundError
-  );
+  if (usedFallback) {
+    await adaptiveMutate(
+      'update',
+      'menus',
+      {
+        stok_langsung: nextStock,
+        cloud_id: typedRow?.cloud_id ?? params.menuId,
+        local_id: localId ?? generateLocalId(),
+        updated_at: new Date().toISOString(),
+      },
+      { eq: { id: params.menuId, user_id: params.userId } }
+    );
+  }
 
-  const { data: currentRow, error: readErr } = await supabase
-    .from('menus')
-    .select('*')
-    .eq('id', params.menuId)
-    .eq('user_id', params.userId)
-    .single();
-  if (readErr) throw readErr;
-
-  const typedRow = currentRow as MenuItem;
-  const currentStock = Number(typedRow?.stok_langsung ?? 0);
-  const nextStock = currentStock + params.delta;
-
-  await adaptiveMutate(
-    'update',
-    'menus',
-    {
-      stok_langsung: nextStock,
-      cloud_id: typedRow?.cloud_id ?? params.menuId,
-      local_id: typedRow?.local_id ?? generateLocalId(),
-      updated_at: new Date().toISOString(),
-    },
-    { eq: { id: params.menuId, user_id: params.userId } }
-  );
-
-  if (!params.skipLog) {
+  if (!params.skipLog && (usedFallback || localId !== null)) {
     await insertLogStok({
       userId: params.userId,
       menuId: params.menuId,
-      menuLocalId: typedRow?.local_id ?? null,
+      menuLocalId: localId,
       namaItem: typedRow?.nama ?? 'Menu',
       satuan: 'pcs',
       jenisAktivitas:
@@ -701,7 +793,7 @@ export async function sesuaikanStokMenu(params: AdjustMenuStockParams): Promise<
     });
   }
 
-  return { cloudId, usedFallback: true };
+  return { cloudId, usedFallback };
 }
 
 export async function catatPengeluaranKas(params: {
@@ -794,9 +886,12 @@ export async function catatWasteLog(params: {
     {
       aliasOverrides: {
         jumlah: 'qty',
-        total_kerugian: 'estimasi_kerugian',
+        total_kerugian: 'nilai_kerugian',
+        nilai_kerugian: 'estimasi_kerugian',
         waktu: 'tanggal',
-        keterangan: 'catatan',
+        keterangan: 'alasan',
+        alasan: 'catatan',
+        bahan_local_id: 'bahan_baku_local_id',
         oleh: 'nama_kasir',
       },
     }

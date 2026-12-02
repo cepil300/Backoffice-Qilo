@@ -20,6 +20,7 @@ import {
   deleteRecord,
   generateCloudId,
   generateLocalId,
+  getErrorMessage,
   sesuaikanStokMenu,
   type AddOn,
   type BahanBaku,
@@ -208,7 +209,8 @@ export function MenuPage({
             (item) =>
               item.id === r.bahan_id ||
               item.id === r.bahan_baku_id ||
-              (r.bahan_local_id && item.local_id === r.bahan_local_id)
+              (r.bahan_local_id && item.local_id === r.bahan_local_id) ||
+              (r.bahan_baku_local_id && item.local_id === r.bahan_baku_local_id)
           );
           if (!b) return null;
           return {
@@ -361,8 +363,7 @@ export function MenuPage({
         form.id ? `Menu "${nama}" berhasil diperbarui.` : `Menu "${nama}" berhasil ditambahkan.`
       );
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal menyimpan data menu.';
-      onNotify('error', msg);
+      onNotify('error', getErrorMessage(err, 'Gagal menyimpan data menu.'));
     } finally {
       setSaving(false);
     }
@@ -448,8 +449,7 @@ export function MenuPage({
       setKategoriNama('');
       setKategoriUrutan(String(kategoriList.length + 2));
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal menyimpan kategori menu.';
-      onNotify('error', msg);
+      onNotify('error', getErrorMessage(err, 'Gagal menyimpan kategori menu.'));
     } finally {
       setSavingKategori(false);
     }
@@ -484,8 +484,7 @@ export function MenuPage({
       }
       setDeleteKategoriTarget(null);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal menghapus kategori.';
-      onNotify('error', msg);
+      onNotify('error', getErrorMessage(err, 'Gagal menghapus kategori.'));
     } finally {
       setDeletingKategori(false);
     }
@@ -514,7 +513,8 @@ export function MenuPage({
             (item) =>
               item.id === ra.bahan_id ||
               item.id === ra.bahan_baku_id ||
-              (ra.bahan_local_id && item.local_id === ra.bahan_local_id)
+              (ra.bahan_local_id && item.local_id === ra.bahan_local_id) ||
+              (ra.bahan_baku_local_id && item.local_id === ra.bahan_baku_local_id)
           );
           if (!b) return null;
           return {
@@ -600,8 +600,7 @@ export function MenuPage({
       setAddonHarga('');
       setAddonRecipes([]);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal menyimpan add-on.';
-      onNotify('error', msg);
+      onNotify('error', getErrorMessage(err, 'Gagal menyimpan add-on.'));
     } finally {
       setSavingAddon(false);
     }
@@ -621,8 +620,7 @@ export function MenuPage({
       onNotify('success', `Add-on "${deleteAddonTarget.nama}" berhasil dihapus.`);
       setDeleteAddonTarget(null);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal menghapus add-on.';
-      onNotify('error', msg);
+      onNotify('error', getErrorMessage(err, 'Gagal menghapus add-on.'));
     } finally {
       setDeletingAddon(false);
     }
@@ -664,10 +662,7 @@ export function MenuPage({
               cloudId: generateCloudId(),
             });
           } catch (kasErr: unknown) {
-            const kasMsg =
-              kasErr instanceof Error
-                ? kasErr.message
-                : 'Gagal mencatat pengeluaran kas kulakan.';
+            const kasMsg = getErrorMessage(kasErr, 'Gagal mencatat pengeluaran kas kulakan.');
             onNotify('info', `Stok menu bertambah, namun catatan kas belum tersimpan: ${kasMsg}`);
           }
         }
@@ -680,8 +675,7 @@ export function MenuPage({
       );
       setRestockTarget(null);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal menambah stok produk jadi.';
-      onNotify('error', msg);
+      onNotify('error', getErrorMessage(err, 'Gagal menambah stok produk jadi.'));
     } finally {
       setSavingRestock(false);
     }
@@ -701,8 +695,7 @@ export function MenuPage({
       onNotify('success', `Menu "${deleteTarget.nama}" berhasil dihapus.`);
       setDeleteTarget(null);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal menghapus menu.';
-      onNotify('error', msg);
+      onNotify('error', getErrorMessage(err, 'Gagal menghapus menu.'));
     } finally {
       setDeleting(false);
     }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { RealtimePostgresChangesPayload, Session } from '@supabase/supabase-js';
 import {
   BarChart3,
@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import {
   adaptiveMutate,
+  getErrorMessage,
   supabase,
   type AddOn,
   type BahanBaku,
@@ -112,8 +113,67 @@ function mergeRealtimeRecord<T extends SyncRecord>(
   return sortFn ? [...next].sort(sortFn) : next;
 }
 
+const normalizeBahanBaku = (b: BahanBaku): BahanBaku => ({
+  ...b,
+  harga_modal_satuan: Number(b.harga_modal_satuan ?? b.harga_beli_per_satuan ?? 0),
+});
+
+const normalizeMenuItem = (m: MenuItem, cats: Kategori[]): MenuItem => {
+  const catName =
+    m.kategori?.trim() ||
+    (m.kategori_local_id !== undefined && m.kategori_local_id !== null
+      ? cats.find((k) => k.local_id === m.kategori_local_id)?.nama
+      : undefined) ||
+    'Umum';
+  return {
+    ...m,
+    kategori: catName,
+    hpp: Number(m.hpp ?? m.harga_modal ?? 0),
+    stok_langsung: Number(m.stok_langsung ?? m.stok ?? 0),
+    is_produk_jadi: m.is_produk_jadi ?? m.pakai_resep === false,
+  };
+};
+
+const normalizeTransaksi = (t: Transaksi): Transaksi => ({
+  ...t,
+  tanggal: Number(t.tanggal ?? t.waktu ?? 0),
+  service: Number(t.service ?? t.service_charge ?? 0),
+  total_hpp: Number(t.total_hpp ?? t.total_modal ?? 0),
+  metode_bayar: t.metode_bayar ?? t.metode_pembayaran ?? 'TUNAI',
+  nama_kasir: t.nama_kasir ?? '',
+});
+
+const normalizeResepMenu = (r: ResepMenu): ResepMenu => ({
+  ...r,
+  bahan_local_id: r.bahan_local_id ?? r.bahan_baku_local_id ?? null,
+});
+
+const normalizeResepAddOn = (r: ResepAddOn): ResepAddOn => ({
+  ...r,
+  bahan_local_id: r.bahan_local_id ?? r.bahan_baku_local_id ?? null,
+});
+
+const normalizeLogStok = (l: LogStok): LogStok => ({
+  ...l,
+  bahan_local_id: l.bahan_local_id ?? l.bahan_baku_local_id ?? null,
+});
+
+const normalizeWasteLog = (w: WasteLog): WasteLog => ({
+  ...w,
+  bahan_local_id: w.bahan_local_id ?? w.bahan_baku_local_id ?? null,
+  total_kerugian: w.total_kerugian ?? w.nilai_kerugian ?? w.estimasi_kerugian ?? 0,
+  keterangan: w.keterangan ?? w.alasan ?? w.catatan ?? null,
+});
+
+const normalizeShiftKasir = (s: ShiftKasir): ShiftKasir => ({
+  ...s,
+  total_penjualan:
+    s.total_penjualan ??
+    Number(s.total_penjualan_tunai ?? 0) + Number(s.total_penjualan_non_tunai ?? 0),
+});
+
 const sortTransaksiDesc = (a: Transaksi, b: Transaksi) =>
-  normalizeTimestamp(b.tanggal) - normalizeTimestamp(a.tanggal);
+  normalizeTimestamp(b.tanggal ?? b.waktu) - normalizeTimestamp(a.tanggal ?? a.waktu);
 
 const sortByNamaAsc = <T extends { nama?: string | null }>(a: T, b: T) =>
   (a.nama || '').localeCompare(b.nama || '', 'id-ID');
@@ -152,6 +212,10 @@ export default function App() {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [menus, setMenus] = useState<MenuItem[]>([]);
   const [kategoriList, setKategoriList] = useState<Kategori[]>([]);
+  const kategoriListRef = useRef<Kategori[]>([]);
+  useEffect(() => {
+    kategoriListRef.current = kategoriList;
+  }, [kategoriList]);
   const [karyawan, setKaryawan] = useState<Karyawan[]>([]);
   const [bahanBaku, setBahanBaku] = useState<BahanBaku[]>([]);
   const [resepMenu, setResepMenu] = useState<ResepMenu[]>([]);
@@ -266,8 +330,7 @@ export default function App() {
           supabase
             .from('transaksi')
             .select('*')
-            .eq('user_id', userId)
-            .order('tanggal', { ascending: false }),
+            .eq('user_id', userId),
           supabase.from('shift_kasir').select('*').eq('user_id', userId).limit(150),
           supabase.from('log_stok').select('*').eq('user_id', userId).limit(200),
           supabase.from('hold_orders').select('*').eq('user_id', userId).limit(100),
@@ -328,16 +391,29 @@ export default function App() {
           }
         }
 
+        const loadedKategori = ((kategoriRes.data as Kategori[]) ?? []).sort(sortKategoriAsc);
+        if (!kategoriRes.error && kategoriRes.data) {
+          setKategoriList(loadedKategori);
+        }
+
         setProfile(resolvedProfile);
-        setMenus(((menusRes.data as MenuItem[]) ?? []).sort(sortByNamaAsc));
-        setBahanBaku(((bahanRes.data as BahanBaku[]) ?? []).sort(sortByNamaAsc));
-        setTransaksi(((trxRes.data as Transaksi[]) ?? []).sort(sortTransaksiDesc));
+        setMenus(
+          ((menusRes.data as MenuItem[]) ?? [])
+            .map((m) => normalizeMenuItem(m, loadedKategori))
+            .sort(sortByNamaAsc)
+        );
+        setBahanBaku(
+          ((bahanRes.data as BahanBaku[]) ?? []).map(normalizeBahanBaku).sort(sortByNamaAsc)
+        );
+        setTransaksi(
+          ((trxRes.data as Transaksi[]) ?? []).map(normalizeTransaksi).sort(sortTransaksiDesc)
+        );
 
         if (!shiftRes.error && shiftRes.data) {
-          setShiftKasir((shiftRes.data as ShiftKasir[]).sort(sortShiftDesc));
+          setShiftKasir((shiftRes.data as ShiftKasir[]).map(normalizeShiftKasir).sort(sortShiftDesc));
         }
         if (!logStokRes.error && logStokRes.data) {
-          setLogStok((logStokRes.data as LogStok[]).sort(sortLogStokDesc));
+          setLogStok((logStokRes.data as LogStok[]).map(normalizeLogStok).sort(sortLogStokDesc));
         }
         if (!holdRes.error && holdRes.data) {
           setHoldOrders((holdRes.data as HoldOrder[]).sort(sortHoldOrderDesc));
@@ -345,26 +421,23 @@ export default function App() {
         if (!karyawanRes.error && karyawanRes.data) {
           setKaryawan((karyawanRes.data as Karyawan[]).sort(sortByNamaAsc));
         }
-        if (!kategoriRes.error && kategoriRes.data) {
-          setKategoriList((kategoriRes.data as Kategori[]).sort(sortKategoriAsc));
-        }
         if (!pengeluaranRes.error && pengeluaranRes.data) {
           setPengeluaranKas((pengeluaranRes.data as PengeluaranKas[]).sort(sortPengeluaranDesc));
         }
         if (!wasteRes.error && wasteRes.data) {
-          setWasteLog((wasteRes.data as WasteLog[]).sort(sortWasteDesc));
+          setWasteLog((wasteRes.data as WasteLog[]).map(normalizeWasteLog).sort(sortWasteDesc));
         }
         if (!resepMenuRes.error && resepMenuRes.data) {
-          setResepMenu(resepMenuRes.data as ResepMenu[]);
+          setResepMenu((resepMenuRes.data as ResepMenu[]).map(normalizeResepMenu));
         }
         if (!addOnsRes.error && addOnsRes.data) {
           setAddOns((addOnsRes.data as AddOn[]).sort(sortByNamaAsc));
         }
         if (!resepAddOnRes.error && resepAddOnRes.data) {
-          setResepAddOn(resepAddOnRes.data as ResepAddOn[]);
+          setResepAddOn((resepAddOnRes.data as ResepAddOn[]).map(normalizeResepAddOn));
         }
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : 'Gagal memuat data dari Supabase.';
+        const msg = getErrorMessage(err, 'Gagal memuat data dari Supabase.');
         setDataError(msg);
         notify('error', msg);
       } finally {
@@ -394,11 +467,15 @@ export default function App() {
           ) {
             return;
           }
+          const normalizedPayload: RealtimePostgresChangesPayload<Transaksi> =
+            typedPayload.eventType === 'INSERT' || typedPayload.eventType === 'UPDATE'
+              ? { ...typedPayload, new: normalizeTransaksi(typedPayload.new) }
+              : typedPayload;
           setTransaksi((prev) =>
-            mergeRealtimeRecord(prev, typedPayload, userId, sortTransaksiDesc)
+            mergeRealtimeRecord(prev, normalizedPayload, userId, sortTransaksiDesc)
           );
           if (typedPayload.eventType === 'INSERT' && typedPayload.new) {
-            const trx = typedPayload.new;
+            const trx = normalizeTransaksi(typedPayload.new);
             notify(
               'info',
               `Transaksi baru masuk: ${trx.nomor_struk || trx.id} (${formatRupiah(trx.total_bayar)})`
@@ -418,15 +495,26 @@ export default function App() {
           ) {
             return;
           }
-          setMenus((prev) => mergeRealtimeRecord(prev, typedPayload, userId, sortByNamaAsc));
+          const normalizedNew =
+            typedPayload.eventType === 'INSERT' || typedPayload.eventType === 'UPDATE'
+              ? normalizeMenuItem(typedPayload.new, kategoriListRef.current)
+              : null;
+          setMenus((prev) =>
+            mergeRealtimeRecord(
+              prev,
+              normalizedNew ? { ...typedPayload, new: normalizedNew } : typedPayload,
+              userId,
+              sortByNamaAsc
+            )
+          );
           if (
-            (typedPayload.eventType === 'INSERT' || typedPayload.eventType === 'UPDATE') &&
-            typedPayload.new?.is_produk_jadi &&
-            Number(typedPayload.new.stok_langsung ?? 0) < 0
+            normalizedNew &&
+            normalizedNew.is_produk_jadi &&
+            Number(normalizedNew.stok_langsung ?? 0) < 0
           ) {
             notify(
               'error',
-              `Peringatan Selisih Offline: Stok ${typedPayload.new.nama} minus (${formatNumber(typedPayload.new.stok_langsung)}). Harap cek fisik barang atau sesuaikan stok.`
+              `Peringatan Selisih Offline: Stok ${normalizedNew.nama} minus (${formatNumber(normalizedNew.stok_langsung)}). Harap cek fisik barang atau sesuaikan stok.`
             );
           }
         }
@@ -443,7 +531,13 @@ export default function App() {
           ) {
             return;
           }
-          setBahanBaku((prev) => mergeRealtimeRecord(prev, typedPayload, userId, sortByNamaAsc));
+          const normalizedPayload: RealtimePostgresChangesPayload<BahanBaku> =
+            typedPayload.eventType === 'INSERT' || typedPayload.eventType === 'UPDATE'
+              ? { ...typedPayload, new: normalizeBahanBaku(typedPayload.new) }
+              : typedPayload;
+          setBahanBaku((prev) =>
+            mergeRealtimeRecord(prev, normalizedPayload, userId, sortByNamaAsc)
+          );
           if (
             (typedPayload.eventType === 'INSERT' || typedPayload.eventType === 'UPDATE') &&
             typedPayload.new &&
@@ -461,7 +555,13 @@ export default function App() {
         { event: '*', schema: 'public', table: 'shift_kasir' },
         (payload) => {
           const typedPayload = payload as RealtimePostgresChangesPayload<ShiftKasir>;
-          setShiftKasir((prev) => mergeRealtimeRecord(prev, typedPayload, userId, sortShiftDesc));
+          const normalizedPayload: RealtimePostgresChangesPayload<ShiftKasir> =
+            typedPayload.eventType === 'INSERT' || typedPayload.eventType === 'UPDATE'
+              ? { ...typedPayload, new: normalizeShiftKasir(typedPayload.new) }
+              : typedPayload;
+          setShiftKasir((prev) =>
+            mergeRealtimeRecord(prev, normalizedPayload, userId, sortShiftDesc)
+          );
         }
       )
       .on(
@@ -469,8 +569,12 @@ export default function App() {
         { event: '*', schema: 'public', table: 'log_stok' },
         (payload) => {
           const typedPayload = payload as RealtimePostgresChangesPayload<LogStok>;
+          const normalizedPayload: RealtimePostgresChangesPayload<LogStok> =
+            typedPayload.eventType === 'INSERT' || typedPayload.eventType === 'UPDATE'
+              ? { ...typedPayload, new: normalizeLogStok(typedPayload.new) }
+              : typedPayload;
           setLogStok((prev) =>
-            mergeRealtimeRecord(prev, typedPayload, userId, sortLogStokDesc).slice(0, 200)
+            mergeRealtimeRecord(prev, normalizedPayload, userId, sortLogStokDesc).slice(0, 200)
           );
         }
       )
@@ -517,7 +621,13 @@ export default function App() {
         { event: '*', schema: 'public', table: 'waste_log' },
         (payload) => {
           const typedPayload = payload as RealtimePostgresChangesPayload<WasteLog>;
-          setWasteLog((prev) => mergeRealtimeRecord(prev, typedPayload, userId, sortWasteDesc));
+          const normalizedPayload: RealtimePostgresChangesPayload<WasteLog> =
+            typedPayload.eventType === 'INSERT' || typedPayload.eventType === 'UPDATE'
+              ? { ...typedPayload, new: normalizeWasteLog(typedPayload.new) }
+              : typedPayload;
+          setWasteLog((prev) =>
+            mergeRealtimeRecord(prev, normalizedPayload, userId, sortWasteDesc)
+          );
         }
       )
       .on(
@@ -525,7 +635,11 @@ export default function App() {
         { event: '*', schema: 'public', table: 'resep_menu' },
         (payload) => {
           const typedPayload = payload as RealtimePostgresChangesPayload<ResepMenu>;
-          setResepMenu((prev) => mergeRealtimeRecord(prev, typedPayload, userId));
+          const normalizedPayload: RealtimePostgresChangesPayload<ResepMenu> =
+            typedPayload.eventType === 'INSERT' || typedPayload.eventType === 'UPDATE'
+              ? { ...typedPayload, new: normalizeResepMenu(typedPayload.new) }
+              : typedPayload;
+          setResepMenu((prev) => mergeRealtimeRecord(prev, normalizedPayload, userId));
         }
       )
       .on(
@@ -541,7 +655,11 @@ export default function App() {
         { event: '*', schema: 'public', table: 'resep_add_on' },
         (payload) => {
           const typedPayload = payload as RealtimePostgresChangesPayload<ResepAddOn>;
-          setResepAddOn((prev) => mergeRealtimeRecord(prev, typedPayload, userId));
+          const normalizedPayload: RealtimePostgresChangesPayload<ResepAddOn> =
+            typedPayload.eventType === 'INSERT' || typedPayload.eventType === 'UPDATE'
+              ? { ...typedPayload, new: normalizeResepAddOn(typedPayload.new) }
+              : typedPayload;
+          setResepAddOn((prev) => mergeRealtimeRecord(prev, normalizedPayload, userId));
         }
       )
       .on(
@@ -572,8 +690,7 @@ export default function App() {
       if (error) throw error;
       notify('info', 'Anda telah keluar dari sesi Qilo Point of Sale.');
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal keluar dari akun.';
-      notify('error', msg);
+      notify('error', getErrorMessage(err, 'Gagal keluar dari akun.'));
     }
   };
 

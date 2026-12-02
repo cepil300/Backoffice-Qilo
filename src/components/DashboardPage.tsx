@@ -24,6 +24,7 @@ import {
   deleteRecord,
   generateCloudId,
   generateLocalId,
+  getErrorMessage,
   insertLogStok,
   sesuaikanStokBahan,
   sesuaikanStokMenu,
@@ -120,7 +121,7 @@ function getExpenseTime(p: PengeluaranKas): number {
 }
 
 function getWasteLoss(w: WasteLog): number {
-  return Number(w.total_kerugian ?? w.estimasi_kerugian ?? 0);
+  return Number(w.total_kerugian ?? w.nilai_kerugian ?? w.estimasi_kerugian ?? 0);
 }
 
 function getWasteQty(w: WasteLog): number {
@@ -128,7 +129,7 @@ function getWasteQty(w: WasteLog): number {
 }
 
 function getWasteNote(w: WasteLog): string {
-  return (w.keterangan ?? w.catatan ?? '-').trim() || '-';
+  return (w.keterangan ?? w.alasan ?? w.catatan ?? '-').trim() || '-';
 }
 
 function getWasteTime(w: WasteLog): number {
@@ -569,8 +570,7 @@ export function DashboardPage({
       onNotify('success', `Waste "${namaItem}" (${formatRupiah(kerugian)}) berhasil dicatat.`);
       setWasteOpen(false);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal mencatat waste log.';
-      onNotify('error', msg);
+      onNotify('error', getErrorMessage(err, 'Gagal mencatat waste log.'));
     } finally {
       setSavingWaste(false);
     }
@@ -586,8 +586,7 @@ export function DashboardPage({
       onNotify('success', `Catatan waste "${deleteWasteTarget.nama_item || 'Waste'}" berhasil dihapus.`);
       setDeleteWasteTarget(null);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal menghapus catatan waste.';
-      onNotify('error', msg);
+      onNotify('error', getErrorMessage(err, 'Gagal menghapus catatan waste.'));
     } finally {
       setDeletingWaste(false);
     }
@@ -628,8 +627,7 @@ export function DashboardPage({
       setExpenseJumlah('');
       setExpenseOpen(false);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal mencatat pengeluaran kas.';
-      onNotify('error', msg);
+      onNotify('error', getErrorMessage(err, 'Gagal mencatat pengeluaran kas.'));
     } finally {
       setSavingExpense(false);
     }
@@ -645,8 +643,7 @@ export function DashboardPage({
       onNotify('success', `Pengeluaran "${deleteExpenseTarget.keterangan}" berhasil dihapus.`);
       setDeleteExpenseTarget(null);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal menghapus pengeluaran kas.';
-      onNotify('error', msg);
+      onNotify('error', getErrorMessage(err, 'Gagal menghapus pengeluaran kas.'));
     } finally {
       setDeletingExpense(false);
     }
@@ -665,8 +662,7 @@ export function DashboardPage({
       );
       setDeleteHoldTarget(null);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal menghapus pesanan aktif.';
-      onNotify('error', msg);
+      onNotify('error', getErrorMessage(err, 'Gagal menghapus pesanan aktif.'));
     } finally {
       setDeletingHold(false);
     }
@@ -771,7 +767,8 @@ export function DashboardPage({
               (b) =>
                 (recipe.bahan_id && b.id === recipe.bahan_id) ||
                 (recipe.bahan_baku_id && b.id === recipe.bahan_baku_id) ||
-                (recipe.bahan_local_id && b.local_id === recipe.bahan_local_id)
+                (recipe.bahan_local_id && b.local_id === recipe.bahan_local_id) ||
+                (recipe.bahan_baku_local_id && b.local_id === recipe.bahan_baku_local_id)
             );
             if (!bahan) continue;
 
@@ -832,7 +829,8 @@ export function DashboardPage({
                 (b) =>
                   (ra.bahan_id && b.id === ra.bahan_id) ||
                   (ra.bahan_baku_id && b.id === ra.bahan_baku_id) ||
-                  (ra.bahan_local_id && b.local_id === ra.bahan_local_id)
+                  (ra.bahan_local_id && b.local_id === ra.bahan_local_id) ||
+                  (ra.bahan_baku_local_id && b.local_id === ra.bahan_baku_local_id)
               );
               if (!bahan) continue;
               const restoreQty = takaran * (ao.qty ?? 1) * item.qty;
@@ -882,8 +880,7 @@ export function DashboardPage({
           : `Transaksi ${strukLabel} berhasil dibatalkan (Void).`
       );
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal membatalkan transaksi.';
-      onNotify('error', msg);
+      onNotify('error', getErrorMessage(err, 'Gagal membatalkan transaksi.'));
     } finally {
       setVoiding(false);
     }

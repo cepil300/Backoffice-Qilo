@@ -23,6 +23,8 @@ import {
   deleteRecord,
   generateCloudId,
   generateLocalId,
+  getErrorMessage,
+  supabase,
   type AddOn,
   type BahanBaku,
   type HoldOrder,
@@ -177,7 +179,9 @@ export function SettingsPage({
     setAlamatToko(profile?.alamat_toko || '');
     setTeleponToko(profile?.telepon_toko || '');
     setFooterStruk(profile?.footer_struk || '');
-    setLebarKertas(profile?.lebar_kertas_struk === '80mm' ? '80mm' : '58mm');
+    setLebarKertas(
+      String(profile?.lebar_kertas_struk ?? '').includes('80') ? '80mm' : '58mm'
+    );
 
     setTampilkanLogo(profile?.tampilkan_logo ?? true);
     setTampilkanTagline(profile?.tampilkan_tagline ?? true);
@@ -213,45 +217,62 @@ export function SettingsPage({
 
     const pajakVal = Math.max(0, Math.min(100, Number(pajakPersen) || 0));
     const serviceVal = Math.max(0, Math.min(100, Number(servicePersen) || 0));
+    const lebarKertasValue =
+      typeof profile?.lebar_kertas_struk === 'number'
+        ? lebarKertas === '80mm'
+          ? 80
+          : 58
+        : lebarKertas;
+
+    const profileFields: Record<string, unknown> = {
+      nama_pemilik: namaPemilik.trim() || null,
+      nama_toko: trimmedStore,
+      tagline_toko: taglineToko.trim() || null,
+      alamat_toko: alamatToko.trim() || null,
+      telepon_toko: teleponToko.trim() || null,
+      footer_struk: footerStruk.trim() || null,
+      lebar_kertas_struk: lebarKertasValue,
+      tampilkan_logo: tampilkanLogo,
+      tampilkan_tagline: tampilkanTagline,
+      tampilkan_alamat: tampilkanAlamat,
+      tampilkan_telepon: tampilkanTelepon,
+      tampilkan_kasir: tampilkanKasir,
+      tampilkan_footer: tampilkanFooter,
+      pajak_aktif: pajakAktif,
+      pajak_persen: pajakVal,
+      service_aktif: serviceAktif,
+      service_persen: serviceVal,
+      pin_owner: trimmedPin,
+      owner_pin: trimmedPin,
+      pertanyaan_keamanan: pertanyaanKeamanan.trim() || null,
+      jawaban_keamanan: jawabanKeamanan.trim() || null,
+      updated_at: new Date().toISOString(),
+    };
 
     setSaving(true);
     try {
-      await adaptiveMutate(
-        'upsert',
-        'profiles',
-        {
-          id: userId,
-          nama_pemilik: namaPemilik.trim() || null,
-          nama_toko: trimmedStore,
-          tagline_toko: taglineToko.trim() || null,
-          alamat_toko: alamatToko.trim() || null,
-          telepon_toko: teleponToko.trim() || null,
-          footer_struk: footerStruk.trim() || null,
-          lebar_kertas_struk: lebarKertas,
-          tampilkan_logo: tampilkanLogo,
-          tampilkan_tagline: tampilkanTagline,
-          tampilkan_alamat: tampilkanAlamat,
-          tampilkan_telepon: tampilkanTelepon,
-          tampilkan_kasir: tampilkanKasir,
-          tampilkan_footer: tampilkanFooter,
-          pajak_aktif: pajakAktif,
-          pajak_persen: pajakVal,
-          service_aktif: serviceAktif,
-          service_persen: serviceVal,
-          pin_owner: trimmedPin,
-          owner_pin: trimmedPin,
-          pertanyaan_keamanan: pertanyaanKeamanan.trim() || null,
-          jawaban_keamanan: jawabanKeamanan.trim() || null,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'id' }
-      );
+      const { data: existingRow, error: checkErr } = await supabase
+        .from('profiles')
+        .select('id')
+        .eq('id', userId)
+        .maybeSingle();
+      if (checkErr) throw checkErr;
+
+      if (existingRow) {
+        await adaptiveMutate('update', 'profiles', profileFields, { eq: { id: userId } });
+      } else {
+        await adaptiveMutate(
+          'upsert',
+          'profiles',
+          { id: userId, ...profileFields },
+          { onConflict: 'id' }
+        );
+      }
 
       await onProfileUpdated();
       onNotify('success', 'Pengaturan toko, struk, pajak, dan keamanan berhasil disimpan.');
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal menyimpan pengaturan toko.';
-      onNotify('error', msg);
+      onNotify('error', getErrorMessage(err, 'Gagal menyimpan pengaturan toko.'));
     } finally {
       setSaving(false);
     }
@@ -324,8 +345,7 @@ export function SettingsPage({
           : `Karyawan "${nama}" berhasil ditambahkan.`
       );
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal menyimpan data karyawan.';
-      onNotify('error', msg);
+      onNotify('error', getErrorMessage(err, 'Gagal menyimpan data karyawan.'));
     } finally {
       setSavingEmp(false);
     }
@@ -354,8 +374,7 @@ export function SettingsPage({
         `Akses kasir "${emp.nama}" ${nextActive ? 'diaktifkan' : 'dinonaktifkan'}.`
       );
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal mengubah status karyawan.';
-      onNotify('error', msg);
+      onNotify('error', getErrorMessage(err, 'Gagal mengubah status karyawan.'));
     } finally {
       setTogglingEmpId(null);
     }
@@ -371,8 +390,7 @@ export function SettingsPage({
       onNotify('success', `Karyawan "${deleteEmpTarget.nama}" berhasil dihapus.`);
       setDeleteEmpTarget(null);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal menghapus karyawan.';
-      onNotify('error', msg);
+      onNotify('error', getErrorMessage(err, 'Gagal menghapus karyawan.'));
     } finally {
       setDeletingEmp(false);
     }

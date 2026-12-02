@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { Coffee, Eye, EyeOff, Loader2, Store, Mail, Lock, AlertCircle, CheckCircle2 } from 'lucide-react';
-import { supabase } from '../lib/supabase';
+import { getErrorMessage, supabase } from '../lib/supabase';
 import coffeeBarInterior from '../assets/images/coffee_bar_interior_1796096032911.jpg';
 
 interface AuthViewProps {
@@ -103,7 +103,7 @@ export function AuthView({ onAuthSuccess }: AuthViewProps) {
         }
       }
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Terjadi kesalahan autentikasi.';
+      const msg = getErrorMessage(err, 'Terjadi kesalahan autentikasi.');
       if (msg.toLowerCase().includes('invalid login credentials')) {
         setErrorMsg('Email atau kata sandi salah. Silakan periksa kembali.');
       } else if (msg.toLowerCase().includes('already registered')) {

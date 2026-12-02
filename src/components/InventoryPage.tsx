@@ -19,6 +19,7 @@ import {
   deleteRecord,
   generateCloudId,
   generateLocalId,
+  getErrorMessage,
   sesuaikanStokBahan,
   type BahanBaku,
   type LogStok,
@@ -347,8 +348,7 @@ export function InventoryPage({
           : `Bahan baku "${nama}" berhasil ditambahkan.`
       );
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal menyimpan bahan baku.';
-      onNotify('error', msg);
+      onNotify('error', getErrorMessage(err, 'Gagal menyimpan bahan baku.'));
     } finally {
       setSavingForm(false);
     }
@@ -404,10 +404,7 @@ export function InventoryPage({
             cloudId: generateCloudId(),
           });
         } catch (kasErr: unknown) {
-          const kasMsg =
-            kasErr instanceof Error
-              ? kasErr.message
-              : 'Gagal mencatat pengeluaran kas kulakan.';
+          const kasMsg = getErrorMessage(kasErr, 'Gagal mencatat pengeluaran kas kulakan.');
           onNotify('info', `Stok bertambah, namun catatan pengeluaran kas gagal: ${kasMsg}`);
         }
       }
@@ -419,8 +416,7 @@ export function InventoryPage({
       );
       setRestockTarget(null);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal memperbarui stok bahan.';
-      onNotify('error', msg);
+      onNotify('error', getErrorMessage(err, 'Gagal memperbarui stok bahan.'));
     } finally {
       setSavingRestock(false);
     }
@@ -434,11 +430,13 @@ export function InventoryPage({
         { column: 'bahan_id', value: deleteTarget.id },
         { column: 'bahan_baku_id', value: deleteTarget.id },
         { column: 'bahan_local_id', value: deleteTarget.local_id },
+        { column: 'bahan_baku_local_id', value: deleteTarget.local_id },
       ]);
       await deleteByForeignKeys('resep_add_on', userId, [
         { column: 'bahan_id', value: deleteTarget.id },
         { column: 'bahan_baku_id', value: deleteTarget.id },
         { column: 'bahan_local_id', value: deleteTarget.local_id },
+        { column: 'bahan_baku_local_id', value: deleteTarget.local_id },
       ]);
       await deleteRecord('bahan_baku', deleteTarget, userId);
 
@@ -446,8 +444,7 @@ export function InventoryPage({
       onNotify('success', `Bahan "${deleteTarget.nama}" berhasil dihapus.`);
       setDeleteTarget(null);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal menghapus bahan baku.';
-      onNotify('error', msg);
+      onNotify('error', getErrorMessage(err, 'Gagal menghapus bahan baku.'));
     } finally {
       setDeleting(false);
     }
