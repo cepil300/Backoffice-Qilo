@@ -142,9 +142,17 @@ export function parseTransaksiItems(itemsJson: string | null | undefined): {
         : [];
     const items: ParsedReceiptItem[] = arr.map((raw: Record<string, unknown>) => {
       const qty = Number(raw.qty ?? raw.jumlah ?? raw.quantity ?? 1) || 1;
-      const harga = Number(
-        raw.harga ?? raw.harga_jual ?? raw.hargaJual ?? raw.price ?? raw.unit_price ?? 0
+      const baseHarga = Number(
+        raw.harga ??
+          raw.harga_jual ??
+          raw.hargaJual ??
+          raw.price ??
+          raw.unit_price ??
+          (raw.hargaMenu !== undefined
+            ? Number(raw.hargaMenu ?? 0) + Number(raw.hargaTambahanAddOn ?? 0)
+            : 0)
       );
+      const harga = Number.isFinite(baseHarga) ? baseHarga : 0;
       const subtotalRaw = Number(raw.subtotal ?? raw.total ?? raw.total_harga ?? 0);
       const subtotal = subtotalRaw > 0 ? subtotalRaw : harga * qty;
       const nama = String(
@@ -154,7 +162,12 @@ export function parseTransaksiItems(itemsJson: string | null | undefined): {
       const catatan = raw.catatan ?? raw.note ?? raw.notes;
 
       const menuIdRaw = raw.menu_id ?? raw.menuId ?? raw.id;
-      const menuLocalIdRaw = raw.menu_local_id ?? raw.menuLocalId ?? raw.local_id ?? raw.localId;
+      const menuLocalIdRaw =
+        raw.menu_local_id ??
+        raw.menuLocalId ??
+        raw.local_id ??
+        raw.localId ??
+        (typeof raw.menuId === 'number' ? raw.menuId : undefined);
       const menuLocalIdNum = Number(menuLocalIdRaw);
 
       const rawAddOns = Array.isArray(raw.add_ons)
@@ -165,7 +178,7 @@ export function parseTransaksiItems(itemsJson: string | null | undefined): {
             ? raw.topping
             : [];
 
-      const addOns: ParsedReceiptAddOn[] = rawAddOns
+      const parsedAddOnsFromArray: ParsedReceiptAddOn[] = rawAddOns
         .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
         .map((a) => {
           const aoLocalNum = Number(
@@ -189,6 +202,20 @@ export function parseTransaksiItems(itemsJson: string | null | undefined): {
             qty: Number.isFinite(aoQty) && aoQty > 0 ? aoQty : 1,
           };
         });
+
+      const addOnsFromSummary: ParsedReceiptAddOn[] =
+        parsedAddOnsFromArray.length === 0 &&
+        typeof raw.addOnsSummary === 'string' &&
+        raw.addOnsSummary.trim()
+          ? raw.addOnsSummary
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+              .map((name) => ({ nama: name }))
+          : [];
+
+      const addOns =
+        parsedAddOnsFromArray.length > 0 ? parsedAddOnsFromArray : addOnsFromSummary;
 
       const pakaiResepVal =
         typeof raw.pakai_resep === 'boolean'

@@ -581,25 +581,48 @@ export function OnlineMenuView({
     setSubmitNotice(null);
 
     const payloadItems = cart.map((item) => {
-      const addOnTotal = item.selectedAddOns.reduce(
-        (s, a) => s + Number(a.harga_tambahan ?? a.harga ?? 0),
-        0
+      const baseMenuPrice = Math.max(0, Math.round(Number(item.menu.harga_jual ?? 0)));
+      const addOnTotal = Math.max(
+        0,
+        Math.round(
+          item.selectedAddOns.reduce(
+            (s, a) => s + Number(a.harga_tambahan ?? a.harga ?? 0),
+            0
+          )
+        )
       );
-      const unitHarga = Number(item.menu.harga_jual ?? 0) + addOnTotal;
+      const unitHarga = baseMenuPrice + addOnTotal;
       const combinedNote = [item.catatan, orderNote.trim()]
         .filter(Boolean)
         .join(' · ');
+      const numericMenuLocalId =
+        item.menu.local_id !== null &&
+        item.menu.local_id !== undefined &&
+        Number.isFinite(Number(item.menu.local_id))
+          ? Math.round(Number(item.menu.local_id))
+          : 0;
+      const numericAddOnIds = item.selectedAddOns
+        .map((ao) => Number(ao.local_id ?? 0))
+        .filter((id) => Number.isFinite(id) && id > 0)
+        .map((id) => Math.round(id));
+      const addOnsSummary = item.selectedAddOns.map((ao) => ao.nama).join(', ');
 
       return {
-        menu_id: item.menu.id,
-        menu_local_id: item.menu.local_id ?? undefined,
-        nama: item.menu.nama,
+        menuId: numericMenuLocalId,
+        namaMenu: item.menu.nama,
+        hargaMenu: baseMenuPrice,
+        addOnIds: numericAddOnIds,
+        addOnsSummary,
+        hargaTambahanAddOn: addOnTotal,
+        catatan: combinedNote,
         qty: item.qty,
+        menu_id: item.menu.id,
+        ...(numericMenuLocalId > 0 ? { menu_local_id: numericMenuLocalId } : {}),
+        nama: item.menu.nama,
         harga: unitHarga,
         subtotal: unitHarga * item.qty,
         pakai_resep: !item.menu.is_produk_jadi,
         is_produk_jadi: Boolean(item.menu.is_produk_jadi),
-        ...(combinedNote ? { catatan: combinedNote } : {}),
         ...(item.selectedAddOns.length > 0
           ? {
               add_ons: item.selectedAddOns.map((ao) => ({
