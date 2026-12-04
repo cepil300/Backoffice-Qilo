@@ -36,6 +36,7 @@ import {
 import { formatNumber, formatRupiah } from '../utils/format';
 import {
   computeMenuAvailability,
+  decodeCatalogSnapshot,
   getAddOnsForMenu,
   normalizeWhatsappPhone,
 } from '../utils/menuAvailability';
@@ -53,6 +54,7 @@ export interface OnlineMenuInitialData {
 interface OnlineMenuViewProps {
   storeId: string;
   initialTable?: string;
+  snapshotParam?: string;
   initialData?: OnlineMenuInitialData;
   isPreview?: boolean;
   onExitPreview?: () => void;
@@ -87,9 +89,28 @@ const sortKategori = (a: Kategori, b: Kategori) => {
   return (a.nama || '').localeCompare(b.nama || '', 'id-ID');
 };
 
+function normalizePublicMenu(m: MenuItem, cats: Kategori[]): MenuItem {
+  const catName =
+    m.kategori?.trim() ||
+    (m.kategori_local_id !== null && m.kategori_local_id !== undefined
+      ? cats.find((k) => k.local_id === m.kategori_local_id)?.nama
+      : undefined) ||
+    'Umum';
+  return {
+    ...m,
+    kategori: catName,
+    stok_langsung: Number(m.stok_langsung ?? m.stok ?? 0),
+    is_produk_jadi:
+      typeof m.is_produk_jadi === 'boolean'
+        ? m.is_produk_jadi
+        : m.pakai_resep === false,
+  };
+}
+
 export function OnlineMenuView({
   storeId,
   initialTable = '',
+  snapshotParam = '',
   initialData,
   isPreview = false,
   onExitPreview,
@@ -98,6 +119,7 @@ export function OnlineMenuView({
   const [loading, setLoading] = useState(!initialData);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [heroImgFailed, setHeroImgFailed] = useState(false);
+  const [usingSnapshotFallback, setUsingSnapshotFallback] = useState(false);
 
   const [storeProfile, setStoreProfile] = useState<Profile | null>(
     initialData?.profile ?? null
@@ -131,9 +153,7 @@ export function OnlineMenuView({
   const [cart, setCart] = useState<CartItem[]>([]);
   const [cartOpen, setCartOpen] = useState(false);
   const [customerName, setCustomerName] = useState('');
-  const [orderType, setOrderType] = useState<'DINE_IN' | 'TAKE_AWAY'>(
-    initialTable ? 'DINE_IN' : 'DINE_IN'
-  );
+  const [orderType, setOrderType] = useState<'DINE_IN' | 'TAKE_AWAY'>('DINE_IN');
   const [tableNumber, setTableNumber] = useState(initialTable);
   const [orderNote, setOrderNote] = useState('');
   const [submittingOrder, setSubmittingOrder] = useState(false);
@@ -144,6 +164,10 @@ export function OnlineMenuView({
   const [justAddedId, setJustAddedId] = useState<string | null>(null);
 
   useEffect(() => {
+    setTableNumber(initialTable);
+  }, [initialTable]);
+
+  useEffect(() => {
     if (!initialData) return;
     setStoreProfile(initialData.profile);
     setKategoriList(initialData.kategoriList);
@@ -152,12 +176,13 @@ export function OnlineMenuView({
     setMenuAddOns(initialData.menuAddOns);
     setResepMenu(initialData.resepMenu);
     setBahanBaku(initialData.bahanBaku);
+    setUsingSnapshotFallback(false);
     setLoading(false);
     setLoadError(null);
   }, [initialData]);
 
   const loadStoreMenu = useCallback(async () => {
-    if (!storeId) {
+    if (!storeId && !snapshotParam) {
       setLoadError('Tautan toko tidak valid.');
       setLoading(false);
       return;
@@ -165,135 +190,166 @@ export function OnlineMenuView({
 
     setLoading(true);
     setLoadError(null);
+    setUsingSnapshotFallback(false);
 
     try {
-      // 1. Try public SECURITY DEFINER RPC first (safe for anonymous customers)
-      const { data: rpcData, error: rpcErr } = await supabase.rpc(
-        'get_public_online_menu',
-        { p_user_id: storeId }
-      );
-
-      if (!rpcErr && rpcData && typeof rpcData === 'object') {
-        const payload = rpcData as {
-          profile?: Profile | null;
-          kategori?: Kategori[];
-          menus?: MenuItem[];
-          add_ons?: AddOn[];
-          menu_add_ons?: MenuAddOnCrossRef[];
-          resep_menu?: ResepMenu[];
-          bahan_baku?: Pick<BahanBaku, 'id' | 'cloud_id' | 'local_id' | 'stok'>[];
-        };
-        const cats = (payload.kategori ?? []).slice().sort(sortKategori);
-        setStoreProfile(payload.profile ?? null);
-        setKategoriList(cats);
-        setMenus(
-          (payload.menus ?? []).map((m) => ({
-            ...m,
-            kategori:
-              m.kategori?.trim() ||
-              (m.kategori_local_id !== null && m.kategori_local_id !== undefined
-                ? cats.find((k) => k.local_id === m.kategori_local_id)?.nama
-                : undefined) ||
-              'Umum',
-            stok_langsung: Number(m.stok_langsung ?? m.stok ?? 0),
-            is_produk_jadi: m.is_produk_jadi ?? m.pakai_resep === false,
-          }))
+      if (storeId) {
+        // 1. Try public SECURITY DEFINER RPC (safe for anonymous customers when enabled)
+        const { data: rpcData, error: rpcErr } = await supabase.rpc(
+          'get_public_online_menu',
+          { p_user_id: storeId }
         );
-        setAddOns(payload.add_ons ?? []);
-        setMenuAddOns(payload.menu_add_ons ?? []);
-        setResepMenu(payload.resep_menu ?? []);
-        setBahanBaku(payload.bahan_baku ?? []);
-        setLoading(false);
-        return;
+
+        if (!rpcErr && rpcData && typeof rpcData === 'object') {
+          const payload = rpcData as {
+            profile?: Profile | null;
+            kategori?: Kategori[];
+            menus?: MenuItem[];
+            add_ons?: AddOn[];
+            menu_add_ons?: MenuAddOnCrossRef[];
+            resep_menu?: ResepMenu[];
+            bahan_baku?: Pick<BahanBaku, 'id' | 'cloud_id' | 'local_id' | 'stok'>[];
+          };
+          const cats = (payload.kategori ?? []).slice().sort(sortKategori);
+          setStoreProfile(payload.profile ?? null);
+          setKategoriList(cats);
+          setMenus(
+            (payload.menus ?? [])
+              .filter((m) => m.aktif !== false)
+              .map((m) => normalizePublicMenu(m, cats))
+          );
+          setAddOns((payload.add_ons ?? []).filter((ao) => ao.aktif !== false));
+          setMenuAddOns(payload.menu_add_ons ?? []);
+          setResepMenu(
+            (payload.resep_menu ?? []).map((r) => ({
+              ...r,
+              bahan_local_id: r.bahan_local_id ?? r.bahan_baku_local_id ?? null,
+            }))
+          );
+          setBahanBaku(payload.bahan_baku ?? []);
+          setLoading(false);
+          return;
+        }
+
+        // 2. Fallback to direct Supabase reads (works when browser has an authenticated session)
+        const [
+          profileRes,
+          katRes,
+          menuRes,
+          addOnRes,
+          crossRefRes,
+          resepRes,
+          bahanRes,
+        ] = await Promise.all([
+          supabase
+            .from('profiles')
+            .select(
+              'id, nama_toko, tagline_toko, alamat_toko, telepon_toko, pajak_aktif, pajak_persen, service_aktif, service_persen'
+            )
+            .eq('id', storeId)
+            .maybeSingle(),
+          supabase.from('kategori').select('*').eq('user_id', storeId),
+          supabase
+            .from('menus')
+            .select('*')
+            .eq('user_id', storeId)
+            .order('nama', { ascending: true }),
+          supabase
+            .from('add_ons')
+            .select('*')
+            .eq('user_id', storeId)
+            .order('nama', { ascending: true }),
+          supabase
+            .from('menu_add_on_cross_ref')
+            .select('*')
+            .eq('user_id', storeId),
+          supabase.from('resep_menu').select('*').eq('user_id', storeId),
+          supabase
+            .from('bahan_baku')
+            .select('id, local_id, stok')
+            .eq('user_id', storeId),
+        ]);
+
+        const loadedCats = ((katRes.data as Kategori[]) ?? []).slice().sort(sortKategori);
+        const loadedMenus = ((menuRes.data as MenuItem[]) ?? [])
+          .filter((m) => m.aktif !== false)
+          .map((m) => normalizePublicMenu(m, loadedCats));
+
+        if (profileRes.data || loadedMenus.length > 0) {
+          setStoreProfile((profileRes.data as Profile | null) ?? null);
+          setKategoriList(loadedCats);
+          setMenus(loadedMenus);
+          setAddOns(
+            ((addOnRes.data as AddOn[]) ?? []).filter((ao) => ao.aktif !== false)
+          );
+          setMenuAddOns((crossRefRes.data as MenuAddOnCrossRef[]) ?? []);
+          setResepMenu(
+            ((resepRes.data as ResepMenu[]) ?? []).map((r) => ({
+              ...r,
+              bahan_local_id: r.bahan_local_id ?? r.bahan_baku_local_id ?? null,
+            }))
+          );
+          setBahanBaku(
+            (bahanRes.data as Pick<BahanBaku, 'id' | 'local_id' | 'stok'>[]) ?? []
+          );
+          setLoading(false);
+          return;
+        }
       }
 
-      // 2. Fallback to direct Supabase reads (works when authenticated or public RLS SELECT is enabled)
-      const [
-        profileRes,
-        katRes,
-        menuRes,
-        addOnRes,
-        crossRefRes,
-        resepRes,
-        bahanRes,
-      ] = await Promise.all([
-        supabase
-          .from('profiles')
-          .select(
-            'id, nama_toko, tagline_toko, alamat_toko, telepon_toko, pajak_aktif, pajak_persen, service_aktif, service_persen'
-          )
-          .eq('id', storeId)
-          .maybeSingle(),
-        supabase.from('kategori').select('*').eq('user_id', storeId),
-        supabase
-          .from('menus')
-          .select(
-            'id, cloud_id, local_id, user_id, nama, kategori, kategori_id, kategori_local_id, harga_jual, pakai_resep, has_add_on, is_produk_jadi, stok_langsung'
-          )
-          .eq('user_id', storeId)
-          .order('nama', { ascending: true }),
-        supabase
-          .from('add_ons')
-          .select('*')
-          .eq('user_id', storeId)
-          .order('nama', { ascending: true }),
-        supabase
-          .from('menu_add_on_cross_ref')
-          .select('*')
-          .eq('user_id', storeId),
-        supabase.from('resep_menu').select('*').eq('user_id', storeId),
-        supabase
-          .from('bahan_baku')
-          .select('id, cloud_id, local_id, stok')
-          .eq('user_id', storeId),
-      ]);
-
-      if (menuRes.error && !profileRes.data) {
-        throw menuRes.error;
+      // 3. Fallback to compact embedded snapshot (#c=...) when Private-Only RLS blocks anonymous reads
+      if (snapshotParam) {
+        const decoded = await decodeCatalogSnapshot(snapshotParam, storeId || 'public');
+        if (decoded) {
+          setStoreProfile(decoded.profile);
+          setKategoriList(decoded.kategoriList);
+          setMenus(decoded.menus);
+          setAddOns(decoded.addOns);
+          setMenuAddOns(decoded.menuAddOns);
+          setResepMenu([]);
+          setBahanBaku([]);
+          setUsingSnapshotFallback(true);
+          setLoading(false);
+          return;
+        }
       }
 
-      const loadedCats = ((katRes.data as Kategori[]) ?? []).slice().sort(sortKategori);
-      const loadedMenus = ((menuRes.data as MenuItem[]) ?? []).map((m) => ({
-        ...m,
-        kategori:
-          m.kategori?.trim() ||
-          (m.kategori_local_id !== null && m.kategori_local_id !== undefined
-            ? loadedCats.find((k) => k.local_id === m.kategori_local_id)?.nama
-            : undefined) ||
-          'Umum',
-        stok_langsung: Number(m.stok_langsung ?? m.stok ?? 0),
-        is_produk_jadi: m.is_produk_jadi ?? m.pakai_resep === false,
-      }));
-
-      if (!profileRes.data && loadedMenus.length === 0) {
-        setLoadError(
-          'Menu toko belum tersedia untuk publik atau tautan toko tidak ditemukan.'
-        );
-      }
-
-      setStoreProfile((profileRes.data as Profile | null) ?? null);
-      setKategoriList(loadedCats);
-      setMenus(loadedMenus);
-      setAddOns((addOnRes.data as AddOn[]) ?? []);
-      setMenuAddOns((crossRefRes.data as MenuAddOnCrossRef[]) ?? []);
-      setResepMenu((resepRes.data as ResepMenu[]) ?? []);
-      setBahanBaku(
-        (bahanRes.data as Pick<BahanBaku, 'id' | 'cloud_id' | 'local_id' | 'stok'>[]) ??
-          []
+      setLoadError(
+        'Menu toko belum dapat diakses publik. Pastikan fungsi get_public_online_menu sudah dijalankan di Supabase atau gunakan tautan katalog lengkap dari Backoffice.'
       );
     } catch (err: unknown) {
+      if (snapshotParam) {
+        const decoded = await decodeCatalogSnapshot(snapshotParam, storeId || 'public');
+        if (decoded) {
+          setStoreProfile(decoded.profile);
+          setKategoriList(decoded.kategoriList);
+          setMenus(decoded.menus);
+          setAddOns(decoded.addOns);
+          setMenuAddOns(decoded.menuAddOns);
+          setResepMenu([]);
+          setBahanBaku([]);
+          setUsingSnapshotFallback(true);
+          setLoading(false);
+          return;
+        }
+      }
       setLoadError(
         getErrorMessage(err, 'Gagal memuat daftar menu toko dari server.')
       );
     } finally {
       setLoading(false);
     }
-  }, [storeId]);
+  }, [storeId, snapshotParam]);
 
   useEffect(() => {
     if (initialData) return;
     loadStoreMenu();
   }, [initialData, loadStoreMenu]);
+
+  const activeMenus = useMemo(
+    () => menus.filter((m) => m.aktif !== false),
+    [menus]
+  );
 
   const categories = useMemo(() => {
     const ordered: string[] = [];
@@ -306,7 +362,7 @@ export function OnlineMenuView({
       }
     });
     const extra: string[] = [];
-    menus.forEach((m) => {
+    activeMenus.forEach((m) => {
       const name = (m.kategori || '').trim();
       if (name && !seen.has(name)) {
         seen.add(name);
@@ -314,15 +370,15 @@ export function OnlineMenuView({
       }
     });
     return [...ordered, ...extra.sort()];
-  }, [kategoriList, menus]);
+  }, [kategoriList, activeMenus]);
 
   const enrichedMenus = useMemo(() => {
-    return menus.map((menu) => ({
+    return activeMenus.map((menu) => ({
       menu,
       availability: computeMenuAvailability(menu, resepMenu, bahanBaku),
       linkedAddOns: getAddOnsForMenu(menu, addOns, menuAddOns),
     }));
-  }, [menus, resepMenu, bahanBaku, addOns, menuAddOns]);
+  }, [activeMenus, resepMenu, bahanBaku, addOns, menuAddOns]);
 
   const filteredMenus = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -567,21 +623,19 @@ export function OnlineMenuView({
           : 'Dine In'
         : 'Take Away';
     const orderCode = `WEB-${String(Date.now()).slice(-5)}`;
-
-    let sentToCashier = false;
+    const noteText = orderNote.trim() || 'Pesanan Online Customer';
 
     try {
       const { error: rpcErr } = await supabase.rpc('submit_online_order', {
         p_user_id: storeId,
         p_nama_pelanggan: cleanName,
         p_nomor_meja: mejaLabel,
+        p_catatan: noteText,
         p_items_json: itemsJson,
         p_total_estimasi: cartSummary.grandTotal,
       });
 
-      if (!rpcErr) {
-        sentToCashier = true;
-      } else {
+      if (rpcErr) {
         const cloudId = generateCloudId();
         const localId = generateLocalId();
         await adaptiveMutate('insert', 'hold_orders', {
@@ -591,47 +645,45 @@ export function OnlineMenuView({
           user_id: storeId,
           nama_pelanggan: cleanName,
           nomor_meja: mejaLabel,
+          catatan: noteText,
           items_json: itemsJson,
           total_estimasi: cartSummary.grandTotal,
           waktu_simpan: Date.now(),
-          status: 'ONLINE_ORDER',
           updated_at: new Date().toISOString(),
         });
-        sentToCashier = true;
       }
 
-      if (sentToCashier && onOrderCreated) {
+      if (onOrderCreated) {
         await onOrderCreated();
       }
+
+      setConfirmedOrder({
+        orderCode,
+        customerName: cleanName,
+        orderType,
+        tableNumber: mejaLabel,
+        items: cart,
+        subtotal: cartSummary.subtotal,
+        pajakAmount: cartSummary.pajakAmount,
+        serviceAmount: cartSummary.serviceAmount,
+        grandTotal: cartSummary.grandTotal,
+        sentToCashier: true,
+        note: orderNote.trim(),
+      });
+      setCart([]);
     } catch (err: unknown) {
       const msg = getErrorMessage(
         err,
-        'Pesanan belum bisa dikirim langsung ke antrean kasir.'
+        'Antrean kasir langsung belum dibuka untuk publik.'
       );
       setSubmitNotice(
         whatsappHref
-          ? `${msg} Silakan klik "Pesan via WhatsApp" atau salin ringkasan pesanan.`
-          : `${msg} Silakan salin ringkasan pesanan dan tunjukkan ke kasir.`
+          ? `${msg} Silakan klik tombol "Via WhatsApp" di bawah atau salin ringkasan pesanan untuk dikirim ke kasir.`
+          : `${msg} Silakan klik "Salin Pesanan" dan tunjukkan ke kasir.`
       );
+    } finally {
       setSubmittingOrder(false);
-      return;
     }
-
-    setConfirmedOrder({
-      orderCode,
-      customerName: cleanName,
-      orderType,
-      tableNumber: mejaLabel,
-      items: cart,
-      subtotal: cartSummary.subtotal,
-      pajakAmount: cartSummary.pajakAmount,
-      serviceAmount: cartSummary.serviceAmount,
-      grandTotal: cartSummary.grandTotal,
-      sentToCashier,
-      note: orderNote.trim(),
-    });
-    setCart([]);
-    setSubmittingOrder(false);
   };
 
   const storeName = storeProfile?.nama_toko?.trim() || 'Kedai Qilo';
@@ -828,7 +880,7 @@ export function OnlineMenuView({
                     : 'bg-[#F4F8FB] text-[#475569] hover:text-[#0F172A] border border-[#E6EEF5]'
                 }`}
               >
-                Semua ({menus.length})
+                Semua ({activeMenus.length})
               </button>
               {categories.map((cat) => (
                 <button
@@ -887,7 +939,7 @@ export function OnlineMenuView({
             <div className="bg-white border border-[#DCE7F0] rounded-2xl p-10 text-center space-y-2">
               <Coffee className="w-9 h-9 text-[#00A2E8]/60 mx-auto" />
               <p className="text-sm font-semibold text-[#0F172A]">
-                {menus.length === 0
+                {activeMenus.length === 0
                   ? 'Menu toko belum tersedia'
                   : 'Menu yang Anda cari tidak ditemukan'}
               </p>
@@ -1497,17 +1549,31 @@ export function OnlineMenuView({
 
                 {/* Checkout Actions */}
                 <div className="p-5 bg-[#F4F8FB] border-t border-[#E6EEF5] space-y-2.5">
-                  <button
-                    type="submit"
-                    disabled={submittingOrder}
-                    className="w-full py-3 px-4 bg-[#00A2E8] hover:bg-[#008AC7] text-white text-sm font-semibold rounded-xl transition-colors flex items-center justify-center gap-2 disabled:opacity-60"
-                  >
-                    {submittingOrder && <Loader2 className="w-4 h-4 animate-spin" />}
-                    <span>Kirim Pesanan ke Kasir</span>
-                  </button>
+                  {!usingSnapshotFallback && (
+                    <button
+                      type="submit"
+                      disabled={submittingOrder}
+                      className="w-full py-3 px-4 bg-[#00A2E8] hover:bg-[#008AC7] text-white text-sm font-semibold rounded-xl transition-colors flex items-center justify-center gap-2 disabled:opacity-60"
+                    >
+                      {submittingOrder && <Loader2 className="w-4 h-4 animate-spin" />}
+                      <span>Kirim Pesanan ke Kasir</span>
+                    </button>
+                  )}
+
+                  {usingSnapshotFallback && whatsappHref && (
+                    <a
+                      href={whatsappHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="w-full py-3 px-4 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-xl transition-colors flex items-center justify-center gap-2"
+                    >
+                      <MessageCircle className="w-4 h-4" />
+                      <span>Kirim Pesanan via WhatsApp</span>
+                    </a>
+                  )}
 
                   <div className="grid grid-cols-2 gap-2">
-                    {whatsappHref ? (
+                    {!usingSnapshotFallback && whatsappHref ? (
                       <a
                         href={whatsappHref}
                         target="_blank"
@@ -1517,11 +1583,20 @@ export function OnlineMenuView({
                         <MessageCircle className="w-3.5 h-3.5" />
                         Via WhatsApp
                       </a>
-                    ) : (
+                    ) : !usingSnapshotFallback ? (
                       <div className="py-2.5 px-3 bg-white border border-[#DCE7F0] text-[#94A3B8] text-xs font-medium rounded-xl flex items-center justify-center gap-1.5 whitespace-nowrap">
                         <MessageCircle className="w-3.5 h-3.5" />
                         WA Belum Diatur
                       </div>
+                    ) : (
+                      <button
+                        type="submit"
+                        disabled={submittingOrder}
+                        className="py-2.5 px-3 bg-white hover:bg-[#E8F7FE] text-[#0077AD] border border-[#CBD9E6] text-xs font-semibold rounded-xl transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-60"
+                      >
+                        {submittingOrder && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        Ke Antrean Kasir
+                      </button>
                     )}
 
                     <button

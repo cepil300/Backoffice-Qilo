@@ -60,6 +60,7 @@ const NAV_ITEMS: { id: NavTab; label: string; shortLabel: string; icon: typeof B
 interface PublicOnlineMenuRoute {
   storeId: string;
   table: string;
+  snapshot: string;
 }
 
 function resolvePublicOnlineMenuRoute(): PublicOnlineMenuRoute | null {
@@ -67,11 +68,17 @@ function resolvePublicOnlineMenuRoute(): PublicOnlineMenuRoute | null {
   const searchParams = new URLSearchParams(window.location.search);
   const queryStoreId = (searchParams.get('menu') || searchParams.get('toko') || '').trim();
   const tableParam = (searchParams.get('meja') || searchParams.get('table') || '').trim();
-  if (queryStoreId) {
-    return { storeId: queryStoreId, table: tableParam };
+  const hash = window.location.hash || '';
+  const hashSnapMatch = hash.match(/[#&]c=([^&]+)/i);
+  const snapshotParam = (
+    searchParams.get('c') ||
+    (hashSnapMatch && hashSnapMatch[1] ? decodeURIComponent(hashSnapMatch[1]) : '')
+  ).trim();
+
+  if (queryStoreId || snapshotParam) {
+    return { storeId: queryStoreId, table: tableParam, snapshot: snapshotParam };
   }
 
-  const hash = window.location.hash || '';
   const hashMatch = hash.match(/^#\/menu\/([^/?#]+)/i);
   if (hashMatch && hashMatch[1]) {
     const hashQueryIdx = hash.indexOf('?');
@@ -80,7 +87,7 @@ function resolvePublicOnlineMenuRoute(): PublicOnlineMenuRoute | null {
       const hashParams = new URLSearchParams(hash.slice(hashQueryIdx + 1));
       hashTable = (hashParams.get('meja') || hashParams.get('table') || '').trim();
     }
-    return { storeId: decodeURIComponent(hashMatch[1]), table: hashTable };
+    return { storeId: decodeURIComponent(hashMatch[1]), table: hashTable, snapshot: snapshotParam };
   }
 
   return null;
@@ -477,6 +484,7 @@ export default function App() {
       <OnlineMenuView
         storeId={publicMenuRoute.storeId}
         initialTable={publicMenuRoute.table}
+        snapshotParam={publicMenuRoute.snapshot}
       />
     );
   }

@@ -33,6 +33,7 @@ import {
 } from '../utils/format';
 import {
   computeMenuAvailability,
+  encodeCatalogSnapshot,
   normalizeWhatsappPhone,
   PUBLIC_ONLINE_MENU_SQL,
 } from '../utils/menuAvailability';
@@ -61,6 +62,8 @@ export function OnlineMenuPage({
   menus,
   bahanBaku,
   resepMenu,
+  addOns,
+  menuAddOns,
   holdOrders,
   syncing = false,
   onRefresh,
@@ -68,6 +71,7 @@ export function OnlineMenuPage({
   onNotify,
 }: OnlineMenuPageProps) {
   const [tableInput, setTableInput] = useState('');
+  const [snapshotHash, setSnapshotHash] = useState('');
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [copiedSql, setCopiedSql] = useState(false);
@@ -77,6 +81,28 @@ export function OnlineMenuPage({
 
   const storeName = profile?.nama_toko?.trim() || 'Kedai Qilo POS';
   const cleanTable = tableInput.trim();
+
+  useEffect(() => {
+    let active = true;
+    encodeCatalogSnapshot({
+      profile,
+      kategoriList,
+      menus,
+      addOns,
+      menuAddOns,
+      resepMenu,
+      bahanBaku,
+    })
+      .then((encoded) => {
+        if (active) setSnapshotHash(encoded);
+      })
+      .catch(() => {
+        if (active) setSnapshotHash('');
+      });
+    return () => {
+      active = false;
+    };
+  }, [profile, kategoriList, menus, addOns, menuAddOns, resepMenu, bahanBaku]);
 
   const onlineMenuUrl = useMemo(() => {
     const origin =
@@ -88,8 +114,11 @@ export function OnlineMenuPage({
     if (cleanTable) {
       url.searchParams.set('meja', cleanTable);
     }
+    if (snapshotHash && snapshotHash.length <= 2400) {
+      url.hash = `c=${snapshotHash}`;
+    }
     return url.toString();
-  }, [userId, cleanTable]);
+  }, [userId, cleanTable, snapshotHash]);
 
   useEffect(() => {
     let active = true;
@@ -113,28 +142,22 @@ export function OnlineMenuPage({
   }, [onlineMenuUrl]);
 
   const catalogStats = useMemo(() => {
+    const activeMenus = menus.filter((m) => m.aktif !== false);
     let availableCount = 0;
     let outOfStockCount = 0;
-    for (const m of menus) {
+    for (const m of activeMenus) {
       const avail = computeMenuAvailability(m, resepMenu, bahanBaku);
       if (avail.isAvailable) availableCount += 1;
       else outOfStockCount += 1;
     }
     return {
-      totalMenus: menus.length,
+      totalMenus: activeMenus.length,
       availableCount,
       outOfStockCount,
       totalCategories: kategoriList.length,
       hasWhatsapp: Boolean(normalizeWhatsappPhone(profile?.telepon_toko)),
     };
   }, [menus, resepMenu, bahanBaku, kategoriList.length, profile?.telepon_toko]);
-
-  const onlineHoldOrders = useMemo(() => {
-    return holdOrders.filter((h) => {
-      const status = (h.status || '').toUpperCase();
-      return status.includes('ONLINE') || status === '' || status === 'PENDING';
-    });
-  }, [holdOrders]);
 
   const handleCopyUrl = async () => {
     try {
@@ -151,7 +174,7 @@ export function OnlineMenuPage({
     try {
       await navigator.clipboard.writeText(PUBLIC_ONLINE_MENU_SQL);
       setCopiedSql(true);
-      onNotify('success', 'Script SQL akses publik berhasil disalin.');
+      onNotify('success', 'Script SQL yang diperbarui berhasil disalin.');
       setTimeout(() => setCopiedSql(false), 2200);
     } catch {
       onNotify('error', 'Gagal menyalin script SQL.');
@@ -173,21 +196,17 @@ export function OnlineMenuPage({
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
-      // Clean white poster background
       ctx.fillStyle = '#FFFFFF';
       ctx.fillRect(0, 0, width, height);
 
-      // Top brand accent strip
       ctx.fillStyle = '#00A2E8';
       ctx.fillRect(0, 0, width, 18);
 
-      // Store name
       ctx.fillStyle = '#0F172A';
       ctx.font = 'bold 40px "Plus Jakarta Sans", sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText(storeName.slice(0, 28), width / 2, 108);
 
-      // Subtitle / Table label
       ctx.fillStyle = '#0077AD';
       ctx.font = '600 24px "Plus Jakarta Sans", sans-serif';
       ctx.fillText(
@@ -196,7 +215,6 @@ export function OnlineMenuPage({
         156
       );
 
-      // QR frame border
       const qrSize = 460;
       const qrX = (width - qrSize) / 2;
       const qrY = 205;
@@ -205,14 +223,13 @@ export function OnlineMenuPage({
       ctx.strokeRect(qrX - 18, qrY - 18, qrSize + 36, qrSize + 36);
       ctx.drawImage(img, qrX, qrY, qrSize, qrSize);
 
-      // Instructions
       ctx.fillStyle = '#0F172A';
       ctx.font = '600 24px "Plus Jakarta Sans", sans-serif';
       ctx.fillText('Scan QR untuk melihat menu & memesan', width / 2, 750);
 
       ctx.fillStyle = '#64748B';
       ctx.font = '400 18px "Plus Jakarta Sans", sans-serif';
-      ctx.fillText('Terhubung real-time dengan Qilo Point of Sale', width / 2, 795);
+      ctx.fillText('Terhubung dengan Qilo Point of Sale', width / 2, 795);
 
       const link = document.createElement('a');
       const slug = storeName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
@@ -235,11 +252,11 @@ export function OnlineMenuPage({
       await onRefresh();
       onNotify(
         'success',
-        `Antrean pesanan "${deleteHoldTarget.nama_pelanggan || 'Pelanggan'}" telah diselesaikan.`
+        `Antrean pesanan "${deleteHoldTarget.nama_pelanggan || 'Pelanggan'}" telah dihapus.`
       );
       setDeleteHoldTarget(null);
     } catch (err: unknown) {
-      onNotify('error', getErrorMessage(err, 'Gagal menghapus antrean pesanan online.'));
+      onNotify('error', getErrorMessage(err, 'Gagal menghapus antrean pesanan.'));
     } finally {
       setDeletingHold(false);
     }
@@ -254,7 +271,7 @@ export function OnlineMenuPage({
             Online Menu Pelanggan
           </h1>
           <p className="text-sm text-[#475569] mt-1">
-            Bagikan tautan atau QR Code meja agar pelanggan dapat melihat katalog menu secara real-time dan mengirim pesanan.
+            Bagikan tautan atau QR Code meja agar pelanggan dapat melihat katalog menu dan mengirim pesanan.
           </p>
         </div>
 
@@ -283,7 +300,7 @@ export function OnlineMenuPage({
                   Tautan &amp; QR Code Meja
                 </h2>
                 <p className="text-xs text-[#475569] mt-0.5">
-                  Tempelkan QR Code di meja pelanggan, kasir, atau bio media sosial toko Anda.
+                  Katalog menu tersemat langsung di tautan sehingga tetap tampil meski database Supabase memakai mode RLS Private-Only.
                 </p>
               </div>
             </div>
@@ -416,7 +433,7 @@ export function OnlineMenuPage({
         </section>
       </div>
 
-      {/* Incoming Online Orders */}
+      {/* Incoming Hold / Online Orders */}
       <section className="bg-white border border-[#DCE7F0] rounded-2xl overflow-hidden">
         <div className="p-5 sm:p-6 border-b border-[#E6EEF5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-start gap-3">
@@ -425,11 +442,10 @@ export function OnlineMenuPage({
             </div>
             <div>
               <h2 className="text-base font-semibold text-[#0F172A]">
-                Antrean Pesanan Online Masuk ({onlineHoldOrders.length})
+                Antrean Pesanan Kasir &amp; Online ({holdOrders.length})
               </h2>
               <p className="text-xs text-[#475569] mt-0.5">
-                Pesanan yang dikirim pelanggan melalui Online Menu tersimpan ke tabel{' '}
-                <code className="font-mono">hold_orders</code> untuk diproses kasir.
+                Daftar pesanan dari tabel <code className="font-mono">hold_orders</code> yang siap diproses di kasir.
               </p>
             </div>
           </div>
@@ -445,13 +461,13 @@ export function OnlineMenuPage({
           </button>
         </div>
 
-        {onlineHoldOrders.length === 0 ? (
+        {holdOrders.length === 0 ? (
           <div className="p-10 text-center text-xs text-[#64748B]">
-            Belum ada pesanan online di antrean saat ini.
+            Belum ada pesanan di antrean saat ini.
           </div>
         ) : (
           <div className="divide-y divide-[#EAF1F7]">
-            {onlineHoldOrders.map((order) => {
+            {holdOrders.map((order) => {
               const { items } = parseTransaksiItems(order.items_json);
               const tableLabel = order.nomor_meja ?? order.meja ?? '-';
               const total = Number(order.total_estimasi ?? order.total ?? 0);
@@ -464,7 +480,7 @@ export function OnlineMenuPage({
                   <div className="space-y-1.5 min-w-0">
                     <div className="flex flex-wrap items-center gap-2 text-xs">
                       <span className="text-sm font-bold text-[#0F172A]">
-                        {order.nama_pelanggan || 'Pelanggan Online'}
+                        {order.nama_pelanggan || 'Pelanggan'}
                       </span>
                       <span className="text-[#64748B]" aria-hidden="true">
                         ·
@@ -514,7 +530,7 @@ export function OnlineMenuPage({
         )}
       </section>
 
-      {/* Supabase Public Access SQL Setup Guide */}
+      {/* Supabase Public RPC Optional Setup Guide (Fixed for user's exact schema) */}
       <section className="bg-white border border-[#DCE7F0] rounded-2xl overflow-hidden">
         <button
           type="button"
@@ -523,11 +539,11 @@ export function OnlineMenuPage({
         >
           <div>
             <h2 className="text-sm font-semibold text-[#0F172A]">
-              Pengaturan Akses Publik Supabase untuk Pelanggan Tanpa Login
+              Script SQL Opsional untuk Live Sync &amp; Antrean Kasir Tanpa Login
             </h2>
             <p className="text-xs text-[#64748B] mt-0.5">
-              Aktifkan fungsi RPC aman (<code className="font-mono">get_public_online_menu</code> &amp;{' '}
-              <code className="font-mono">submit_online_order</code>) agar HP pelanggan bisa membaca menu saat tidak login.
+              Sudah disesuaikan dengan skema kolom terbaru (<code className="font-mono">menus.stok</code>,{' '}
+              <code className="font-mono">kategori_local_id</code>, <code className="font-mono">hold_orders</code>) agar tidak error kolom hilang.
             </p>
           </div>
           {sqlGuideOpen ? (
@@ -541,7 +557,7 @@ export function OnlineMenuPage({
           <div className="px-6 pb-6 pt-2 border-t border-[#E6EEF5] space-y-3">
             <div className="flex items-center justify-between gap-3">
               <span className="text-xs text-[#475569]">
-                Salin dan jalankan script berikut sekali di Supabase Dashboard → SQL Editor:
+                Ganti script RPC lama di Supabase SQL Editor dengan versi terbaru ini jika ingin mode live database publik aktif:
               </span>
               <button
                 type="button"
@@ -570,8 +586,8 @@ export function OnlineMenuPage({
 
       <ConfirmModal
         open={Boolean(deleteHoldTarget)}
-        title="Hapus Pesanan Online dari Antrean?"
-        description={`Pesanan atas nama "${deleteHoldTarget?.nama_pelanggan ?? 'Pelanggan'}" akan dihapus dari daftar antrean online.`}
+        title="Hapus Pesanan dari Antrean?"
+        description={`Pesanan atas nama "${deleteHoldTarget?.nama_pelanggan ?? 'Pelanggan'}" akan dihapus dari daftar antrean.`}
         confirmLabel="Ya, Hapus"
         loading={deletingHold}
         onConfirm={handleConfirmDeleteHold}

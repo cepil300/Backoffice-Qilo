@@ -122,6 +122,7 @@ export interface MenuItem {
   is_produk_jadi: boolean;
   stok_langsung: number;
   stok?: number | null;
+  aktif?: boolean | null;
   updated_at: string | null;
 }
 
@@ -163,6 +164,7 @@ export interface AddOn {
   nama: string;
   harga?: number | null;
   harga_tambahan?: number | null;
+  aktif?: boolean | null;
   updated_at?: string | null;
 }
 
