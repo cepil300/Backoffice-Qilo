@@ -2,6 +2,7 @@ import { useMemo, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   ArrowUpCircle,
+  Calculator,
   Coffee,
   Edit3,
   FolderKanban,
@@ -86,6 +87,129 @@ const EMPTY_FORM: MenuFormState = {
 interface RecipeDraftRow {
   bahanId: string;
   jumlah: string;
+}
+
+interface RecipeRowDetail {
+  bahan: BahanBaku;
+  qty: number;
+  unitCost: number;
+  subtotalCost: number;
+  possiblePortions: number;
+}
+
+interface RecipeMetrics {
+  totalHpp: number;
+  estimatedPortions: number;
+  hasValidIngredients: boolean;
+  limitingBahan: {
+    nama: string;
+    stok: number;
+    satuan: string;
+    possiblePortions: number;
+  } | null;
+  rowDetails: RecipeRowDetail[];
+}
+
+function getRecipesForMenu(menu: MenuItem, resepMenu: ResepMenu[]): ResepMenu[] {
+  return resepMenu.filter(
+    (r) =>
+      r.menu_id === menu.id ||
+      (Boolean(menu.cloud_id) && r.menu_id === menu.cloud_id) ||
+      (menu.local_id !== null &&
+        menu.local_id !== undefined &&
+        r.menu_local_id === menu.local_id)
+  );
+}
+
+function findBahanForRecipeRow(
+  recipe: {
+    bahan_id?: string | null;
+    bahan_baku_id?: string | null;
+    bahan_local_id?: number | null;
+    bahan_baku_local_id?: number | null;
+  },
+  bahanBaku: BahanBaku[]
+): BahanBaku | undefined {
+  return bahanBaku.find(
+    (item) =>
+      (Boolean(recipe.bahan_id) &&
+        (item.id === recipe.bahan_id || item.cloud_id === recipe.bahan_id)) ||
+      (Boolean(recipe.bahan_baku_id) &&
+        (item.id === recipe.bahan_baku_id || item.cloud_id === recipe.bahan_baku_id)) ||
+      (recipe.bahan_local_id !== null &&
+        recipe.bahan_local_id !== undefined &&
+        item.local_id === recipe.bahan_local_id) ||
+      (recipe.bahan_baku_local_id !== null &&
+        recipe.bahan_baku_local_id !== undefined &&
+        item.local_id === recipe.bahan_baku_local_id)
+  );
+}
+
+function computeRecipeMetrics(
+  items: { bahan: BahanBaku; qty: number }[]
+): RecipeMetrics {
+  const rowDetails: RecipeRowDetail[] = [];
+  const aggregatedByBahan = new Map<string, { bahan: BahanBaku; totalQty: number }>();
+  let totalCostRaw = 0;
+
+  for (const { bahan, qty } of items) {
+    if (!Number.isFinite(qty) || qty <= 0) continue;
+    const unitCost = Number(bahan.harga_modal_satuan ?? bahan.harga_beli_per_satuan ?? 0);
+    const subtotalCost = qty * unitCost;
+    const stokBahan = Number(bahan.stok ?? 0);
+    const possiblePortions = stokBahan > 0 ? Math.floor(stokBahan / qty) : 0;
+
+    totalCostRaw += subtotalCost;
+    rowDetails.push({
+      bahan,
+      qty,
+      unitCost,
+      subtotalCost,
+      possiblePortions,
+    });
+
+    const existingAgg = aggregatedByBahan.get(bahan.id);
+    if (existingAgg) {
+      existingAgg.totalQty += qty;
+    } else {
+      aggregatedByBahan.set(bahan.id, { bahan, totalQty: qty });
+    }
+  }
+
+  if (aggregatedByBahan.size === 0) {
+    return {
+      totalHpp: 0,
+      estimatedPortions: 0,
+      hasValidIngredients: false,
+      limitingBahan: null,
+      rowDetails,
+    };
+  }
+
+  let minPortions = Infinity;
+  let limitingBahan: RecipeMetrics['limitingBahan'] = null;
+
+  for (const { bahan, totalQty } of aggregatedByBahan.values()) {
+    const stokBahan = Number(bahan.stok ?? 0);
+    const portions = stokBahan > 0 && totalQty > 0 ? Math.floor(stokBahan / totalQty) : 0;
+    if (portions < minPortions) {
+      minPortions = portions;
+      limitingBahan = {
+        nama: bahan.nama,
+        stok: stokBahan,
+        satuan: bahan.satuan,
+        possiblePortions: portions,
+      };
+    }
+  }
+
+  return {
+    totalHpp: Math.max(0, Math.round(totalCostRaw)),
+    estimatedPortions: Number.isFinite(minPortions) ? Math.max(0, minPortions) : 0,
+    hasValidIngredients: true,
+    limitingBahan,
+    rowDetails,
+  };
 }
 
 export function MenuPage({
@@ -215,21 +339,11 @@ export function MenuPage({
       stok_langsung: String(menu.stok_langsung ?? 0),
     });
 
-    const existingRecipes = resepMenu.filter(
-      (r) =>
-        r.menu_id === menu.id ||
-        (menu.local_id && r.menu_local_id === menu.local_id)
-    );
+    const existingRecipes = getRecipesForMenu(menu, resepMenu);
     setRecipeRows(
       existingRecipes
         .map((r) => {
-          const b = bahanBaku.find(
-            (item) =>
-              item.id === r.bahan_id ||
-              item.id === r.bahan_baku_id ||
-              (r.bahan_local_id && item.local_id === r.bahan_local_id) ||
-              (r.bahan_baku_local_id && item.local_id === r.bahan_baku_local_id)
-          );
+          const b = findBahanForRecipeRow(r, bahanBaku);
           if (!b) return null;
           return {
             bahanId: b.id,
@@ -317,17 +431,51 @@ export function MenuPage({
     setHargaKulakanPerPcs(String(menu.hpp ?? 0));
   };
 
+  const draftRecipeMetrics = useMemo(() => {
+    const resolvedItems = recipeRows
+      .map((row) => {
+        const bahan = bahanBaku.find((b) => b.id === row.bahanId);
+        const qty = Number(row.jumlah);
+        if (!bahan || !Number.isFinite(qty) || qty <= 0) return null;
+        return { bahan, qty };
+      })
+      .filter((item): item is { bahan: BahanBaku; qty: number } => Boolean(item));
+    return computeRecipeMetrics(resolvedItems);
+  }, [recipeRows, bahanBaku]);
+
   const liveHargaJual = Number(form.harga_jual) || 0;
-  const liveHpp = Number(form.hpp) || 0;
+  const liveHpp = form.is_produk_jadi
+    ? Math.max(0, Math.round(Number(form.hpp) || 0))
+    : draftRecipeMetrics.totalHpp;
   const liveMargin = liveHargaJual - liveHpp;
   const liveMarginPct = liveHargaJual > 0 ? (liveMargin / liveHargaJual) * 100 : 0;
+
+  const handleToggleProdukJadi = () => {
+    setForm((f) => {
+      const nextIsProdukJadi = !f.is_produk_jadi;
+      if (nextIsProdukJadi && (!f.hpp || Number(f.hpp) === 0) && draftRecipeMetrics.totalHpp > 0) {
+        return {
+          ...f,
+          is_produk_jadi: true,
+          hpp: String(draftRecipeMetrics.totalHpp),
+        };
+      }
+      return { ...f, is_produk_jadi: nextIsProdukJadi };
+    });
+  };
+
+  const handleAddRecipeRow = () => {
+    if (bahanBaku.length === 0) return;
+    const usedIds = new Set(recipeRows.map((r) => r.bahanId));
+    const nextBahan = bahanBaku.find((b) => !usedIds.has(b.id)) ?? bahanBaku[0];
+    setRecipeRows((prev) => [...prev, { bahanId: nextBahan.id, jumlah: '1' }]);
+  };
 
   const handleSaveMenu = async (e: FormEvent) => {
     e.preventDefault();
     const nama = form.nama.trim();
     const kategori = form.kategori.trim() || 'Umum';
     const hargaJual = Math.max(0, Math.round(Number(form.harga_jual) || 0));
-    const hpp = Math.max(0, Math.round(Number(form.hpp) || 0));
     const parsedStok = Number(form.stok_langsung);
     const stokLangsung =
       form.is_produk_jadi && Number.isFinite(parsedStok) ? parsedStok : 0;
@@ -336,6 +484,18 @@ export function MenuPage({
       onNotify('error', 'Nama menu tidak boleh kosong.');
       return;
     }
+
+    if (!form.is_produk_jadi && !draftRecipeMetrics.hasValidIngredients) {
+      onNotify(
+        'error',
+        'Produk racikan wajib memiliki minimal 1 bahan baku pada resep dengan takaran lebih dari 0.'
+      );
+      return;
+    }
+
+    const hpp = form.is_produk_jadi
+      ? Math.max(0, Math.round(Number(form.hpp) || 0))
+      : draftRecipeMetrics.totalHpp;
 
     setSaving(true);
     try {
@@ -1061,14 +1221,23 @@ export function MenuPage({
               ) : (
                 filteredMenus.map((menu) => {
                   const hargaJual = Number(menu.harga_jual ?? 0);
-                  const hpp = Number(menu.hpp ?? 0);
+                  const menuRecipes = getRecipesForMenu(menu, resepMenu);
+                  const resolvedRecipeItems = menuRecipes
+                    .map((r) => {
+                      const bahan = findBahanForRecipeRow(r, bahanBaku);
+                      const qty = Number(r.jumlah ?? r.jumlah_pakai ?? r.takaran ?? 0);
+                      if (!bahan || !Number.isFinite(qty) || qty <= 0) return null;
+                      return { bahan, qty };
+                    })
+                    .filter((item): item is { bahan: BahanBaku; qty: number } => Boolean(item));
+                  const recipeMetrics = computeRecipeMetrics(resolvedRecipeItems);
+                  const hpp =
+                    !menu.is_produk_jadi && recipeMetrics.hasValidIngredients
+                      ? recipeMetrics.totalHpp
+                      : Number(menu.hpp ?? 0);
                   const margin = hargaJual - hpp;
                   const marginPct = hargaJual > 0 ? (margin / hargaJual) * 100 : 0;
-                  const recipeCount = resepMenu.filter(
-                    (r) =>
-                      r.menu_id === menu.id ||
-                      (menu.local_id && r.menu_local_id === menu.local_id)
-                  ).length;
+                  const recipeCount = menuRecipes.length;
                   const addonCount = menuAddOns.filter(
                     (ref) =>
                       ref.menu_id === menu.id ||
@@ -1095,7 +1264,10 @@ export function MenuPage({
                         {formatRupiah(hargaJual)}
                       </td>
                       <td className="py-3.5 px-4 text-right font-mono tabular-nums text-[#475569] whitespace-nowrap">
-                        {formatRupiah(hpp)}
+                        <span>{formatRupiah(hpp)}</span>
+                        {!menu.is_produk_jadi && recipeMetrics.hasValidIngredients && (
+                          <span className="block text-[10px] text-[#0077AD]">otomatis resep</span>
+                        )}
                       </td>
                       <td className="py-3.5 px-4 text-right font-mono tabular-nums whitespace-nowrap">
                         <span
@@ -1123,9 +1295,31 @@ export function MenuPage({
                               {formatNumber(menu.stok_langsung)} pcs
                             </span>
                           </span>
+                        ) : recipeMetrics.hasValidIngredients ? (
+                          <div className="space-y-0.5">
+                            <span className="text-[#0F172A] font-medium block">
+                              Racikan ({recipeCount} bahan) ·{' '}
+                              <span
+                                className={`font-mono font-semibold ${
+                                  recipeMetrics.estimatedPortions <= 5
+                                    ? 'text-red-600'
+                                    : 'text-[#0077AD]'
+                                }`}
+                              >
+                                {formatNumber(recipeMetrics.estimatedPortions)} porsi
+                              </span>
+                            </span>
+                            {recipeMetrics.limitingBahan && (
+                              <span className="text-[11px] text-[#64748B] block">
+                                Pembatas: {recipeMetrics.limitingBahan.nama} (
+                                {formatNumber(recipeMetrics.limitingBahan.stok)}{' '}
+                                {recipeMetrics.limitingBahan.satuan})
+                              </span>
+                            )}
+                          </div>
                         ) : (
-                          <span className="text-[#64748B]">
-                            Racikan Resep{recipeCount > 0 ? ` (${recipeCount} bahan)` : ''}
+                          <span className="text-amber-700 font-medium">
+                            Racikan · Belum ada resep
                           </span>
                         )}
                       </td>
@@ -1233,7 +1427,177 @@ export function MenuPage({
                   </datalist>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {/* Toggle Produk Jadi / Produk Racikan */}
+                <div className="pt-2 border-t border-[#E6EEF5]">
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <span className="text-sm font-semibold text-[#0F172A] block">
+                        Produk Jadi / Tanpa Racikan
+                      </span>
+                      <span className="text-xs text-[#64748B]">
+                        {form.is_produk_jadi
+                          ? 'Aktif: HPP dan stok diisi manual per unit (misal pastry, air mineral).'
+                          : 'Nonaktif (Produk Racikan): HPP dan estimasi stok dihitung otomatis dari resep bahan baku.'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={form.is_produk_jadi}
+                      onClick={handleToggleProdukJadi}
+                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00A2E8] ${
+                        form.is_produk_jadi ? 'bg-[#00A2E8]' : 'bg-[#CBD5E1]'
+                      }`}
+                    >
+                      <span
+                        className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition-transform ${
+                          form.is_produk_jadi ? 'translate-x-5' : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  {!form.is_produk_jadi && (
+                    <div className="mt-4 p-3.5 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0F172A]">
+                          <Layers className="w-3.5 h-3.5 text-[#00A2E8]" />
+                          <span>Komposisi Resep Bahan Baku ({recipeRows.length})</span>
+                        </div>
+                        {bahanBaku.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={handleAddRecipeRow}
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-[#0077AD] hover:underline"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            Tambah Bahan
+                          </button>
+                        )}
+                      </div>
+
+                      {recipeRows.length === 0 ? (
+                        <div className="rounded-lg bg-white border border-dashed border-[#CBD9E6] p-3 text-xs text-[#64748B]">
+                          {bahanBaku.length === 0 ? (
+                            'Belum ada data bahan baku. Tambahkan bahan baku terlebih dahulu di tab Stok Bahan Baku.'
+                          ) : (
+                            <div className="flex items-center justify-between gap-2">
+                              <span>
+                                Tambahkan minimal 1 bahan baku agar HPP dan ketersediaan porsi terhitung otomatis.
+                              </span>
+                              <button
+                                type="button"
+                                onClick={handleAddRecipeRow}
+                                className="shrink-0 px-2.5 py-1 text-xs font-semibold text-[#0077AD] bg-[#E8F7FE] hover:bg-[#D5EFFC] rounded-lg"
+                              >
+                                + Pilih Bahan
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="space-y-2.5">
+                          {recipeRows.map((row, idx) => {
+                            const selectedB = bahanBaku.find((b) => b.id === row.bahanId);
+                            const qty = Number(row.jumlah);
+                            const validQty = Number.isFinite(qty) && qty > 0;
+                            const unitCost = Number(
+                              selectedB?.harga_modal_satuan ??
+                                selectedB?.harga_beli_per_satuan ??
+                                0
+                            );
+                            const rowCost = validQty ? qty * unitCost : 0;
+                            const stokBahan = Number(selectedB?.stok ?? 0);
+                            const rowPortions =
+                              selectedB && validQty && stokBahan > 0
+                                ? Math.floor(stokBahan / qty)
+                                : 0;
+
+                            return (
+                              <div
+                                key={idx}
+                                className="p-2.5 rounded-lg bg-white border border-[#DCE7F0] space-y-1.5"
+                              >
+                                <div className="flex items-center gap-2">
+                                  <select
+                                    value={row.bahanId}
+                                    onChange={(e) =>
+                                      setRecipeRows((prev) =>
+                                        prev.map((r, i) =>
+                                          i === idx ? { ...r, bahanId: e.target.value } : r
+                                        )
+                                      )
+                                    }
+                                    className="flex-1 min-w-0 px-2.5 py-1.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-lg text-xs text-[#0F172A]"
+                                  >
+                                    {bahanBaku.map((b) => (
+                                      <option key={b.id} value={b.id}>
+                                        {b.nama} (Stok: {formatNumber(b.stok)} {b.satuan} ·{' '}
+                                        {formatRupiah(b.harga_modal_satuan)}/{b.satuan})
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <input
+                                    type="number"
+                                    min="0.01"
+                                    step="any"
+                                    required
+                                    value={row.jumlah}
+                                    onChange={(e) =>
+                                      setRecipeRows((prev) =>
+                                        prev.map((r, i) =>
+                                          i === idx ? { ...r, jumlah: e.target.value } : r
+                                        )
+                                      )
+                                    }
+                                    placeholder="Takaran"
+                                    className="w-20 px-2.5 py-1.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-lg text-xs font-mono text-[#0F172A]"
+                                  />
+                                  <span className="text-[11px] text-[#64748B] w-10 truncate">
+                                    {selectedB?.satuan || ''}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setRecipeRows((prev) => prev.filter((_, i) => i !== idx))
+                                    }
+                                    aria-label="Hapus baris resep"
+                                    className="p-1 text-[#64748B] hover:text-red-600"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                                {selectedB && (
+                                  <div className="flex items-center justify-between text-[11px] text-[#64748B] px-0.5">
+                                    <span>
+                                      Modal takaran:{' '}
+                                      <span className="font-mono font-semibold text-[#0F172A]">
+                                        {formatRupiah(Math.round(rowCost))}
+                                      </span>
+                                    </span>
+                                    <span
+                                      className={
+                                        rowPortions === 0
+                                          ? 'text-red-600 font-semibold'
+                                          : 'text-[#0077AD] font-medium'
+                                      }
+                                    >
+                                      Sisa {formatNumber(stokBahan)} {selectedB.satuan} (cukup{' '}
+                                      {formatNumber(rowPortions)} porsi)
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Harga Jual, HPP, & Stok */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-[#E6EEF5]">
                   <div>
                     <label htmlFor="menu-harga" className="block text-sm font-medium text-[#0F172A] mb-1.5">
                       Harga Jual (Rp)
@@ -1250,23 +1614,102 @@ export function MenuPage({
                       className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
                     />
                   </div>
+
+                  {form.is_produk_jadi ? (
+                    <div>
+                      <label htmlFor="menu-hpp" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                        Modal / HPP (Rp)
+                      </label>
+                      <input
+                        id="menu-hpp"
+                        type="number"
+                        min="0"
+                        step="100"
+                        required
+                        value={form.hpp}
+                        onChange={(e) => setForm((f) => ({ ...f, hpp: e.target.value }))}
+                        placeholder="9500"
+                        className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                      />
+                    </div>
+                  ) : (
+                    <div>
+                      <span className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                        Modal / HPP Otomatis (Rp)
+                      </span>
+                      <div className="w-full px-3.5 py-2.5 bg-[#E8F7FE]/70 border border-[#CBEAF9] rounded-xl flex items-center justify-between gap-2">
+                        <span className="text-sm font-mono tabular-nums font-bold text-[#0077AD]">
+                          {formatRupiah(draftRecipeMetrics.totalHpp)}
+                        </span>
+                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#0077AD]">
+                          <Calculator className="w-3.5 h-3.5" />
+                          Dari resep
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {form.is_produk_jadi ? (
                   <div>
-                    <label htmlFor="menu-hpp" className="block text-sm font-medium text-[#0F172A] mb-1.5">
-                      Modal / HPP (Rp)
+                    <label
+                      htmlFor="menu-stok"
+                      className="block text-sm font-medium text-[#0F172A] mb-1.5"
+                    >
+                      Stok Langsung (Pcs)
                     </label>
                     <input
-                      id="menu-hpp"
+                      id="menu-stok"
                       type="number"
-                      min="0"
-                      step="100"
+                      step="any"
                       required
-                      value={form.hpp}
-                      onChange={(e) => setForm((f) => ({ ...f, hpp: e.target.value }))}
-                      placeholder="9500"
+                      value={form.stok_langsung}
+                      onChange={(e) =>
+                        setForm((f) => ({ ...f, stok_langsung: e.target.value }))
+                      }
+                      placeholder="0"
                       className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
                     />
                   </div>
-                </div>
+                ) : (
+                  <div
+                    className={`px-4 py-3 rounded-xl border text-xs space-y-1 ${
+                      !draftRecipeMetrics.hasValidIngredients
+                        ? 'bg-amber-50 border-amber-200 text-amber-900'
+                        : draftRecipeMetrics.estimatedPortions === 0
+                        ? 'bg-red-50 border-red-200 text-red-900'
+                        : 'bg-[#E8F7FE]/60 border-[#CBEAF9] text-[#0F172A]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-sm">
+                      <span className="font-medium">Estimasi Stok Tersedia (Dari Bahan Baku)</span>
+                      <span
+                        className={`font-mono tabular-nums font-bold ${
+                          !draftRecipeMetrics.hasValidIngredients
+                            ? 'text-amber-700'
+                            : draftRecipeMetrics.estimatedPortions === 0
+                            ? 'text-red-600'
+                            : 'text-[#0077AD]'
+                        }`}
+                      >
+                        {formatNumber(draftRecipeMetrics.estimatedPortions)} porsi
+                      </span>
+                    </div>
+                    <p className="text-[11px] opacity-85 leading-relaxed">
+                      {!draftRecipeMetrics.hasValidIngredients
+                        ? 'Tambahkan bahan baku pada resep di atas untuk menghitung HPP dan ketersediaan stok otomatis.'
+                        : draftRecipeMetrics.estimatedPortions === 0 && draftRecipeMetrics.limitingBahan
+                        ? `Stok ${draftRecipeMetrics.limitingBahan.nama} habis/kurang (tersisa ${formatNumber(
+                            draftRecipeMetrics.limitingBahan.stok
+                          )} ${draftRecipeMetrics.limitingBahan.satuan}).`
+                        : draftRecipeMetrics.limitingBahan
+                        ? `Dihitung otomatis dari bahan pembatas: ${draftRecipeMetrics.limitingBahan.nama} (sisa ${formatNumber(
+                            draftRecipeMetrics.limitingBahan.stok
+                          )} ${draftRecipeMetrics.limitingBahan.satuan}).`
+                        : 'Dihitung otomatis dari ketersediaan stok bahan baku.'}
+                    </p>
+                  </div>
+                )}
 
                 {/* Live Profit Margin Preview */}
                 <div className="flex items-center justify-between px-4 py-3 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] text-sm">
@@ -1278,146 +1721,6 @@ export function MenuPage({
                   >
                     {formatRupiah(liveMargin)} ({liveMarginPct.toFixed(1)}%)
                   </span>
-                </div>
-
-                {/* Toggle Produk Jadi / Tanpa Racikan */}
-                <div className="pt-2 border-t border-[#E6EEF5]">
-                  <div className="flex items-center justify-between gap-4">
-                    <div>
-                      <span className="text-sm font-semibold text-[#0F172A] block">
-                        Produk Jadi / Tanpa Racikan
-                      </span>
-                      <span className="text-xs text-[#64748B]">
-                        Aktifkan jika stok dihitung langsung per unit (misal pastry, air mineral).
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={form.is_produk_jadi}
-                      onClick={() =>
-                        setForm((f) => ({ ...f, is_produk_jadi: !f.is_produk_jadi }))
-                      }
-                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00A2E8] ${
-                        form.is_produk_jadi ? 'bg-[#00A2E8]' : 'bg-[#CBD5E1]'
-                      }`}
-                    >
-                      <span
-                        className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition-transform ${
-                          form.is_produk_jadi ? 'translate-x-5' : 'translate-x-0'
-                        }`}
-                      />
-                    </button>
-                  </div>
-
-                  {form.is_produk_jadi ? (
-                    <div className="mt-4">
-                      <label
-                        htmlFor="menu-stok"
-                        className="block text-sm font-medium text-[#0F172A] mb-1.5"
-                      >
-                        Stok Langsung (Pcs)
-                      </label>
-                      <input
-                        id="menu-stok"
-                        type="number"
-                        step="any"
-                        required
-                        value={form.stok_langsung}
-                        onChange={(e) =>
-                          setForm((f) => ({ ...f, stok_langsung: e.target.value }))
-                        }
-                        placeholder="0"
-                        className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                      />
-                    </div>
-                  ) : (
-                    <div className="mt-4 p-3.5 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] space-y-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0F172A]">
-                          <Layers className="w-3.5 h-3.5 text-[#00A2E8]" />
-                          <span>Resep Bahan Baku ({recipeRows.length})</span>
-                        </div>
-                        {bahanBaku.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setRecipeRows((prev) => [
-                                ...prev,
-                                { bahanId: bahanBaku[0].id, jumlah: '10' },
-                              ])
-                            }
-                            className="inline-flex items-center gap-1 text-xs font-semibold text-[#0077AD] hover:underline"
-                          >
-                            <Plus className="w-3.5 h-3.5" />
-                            Tambah Bahan
-                          </button>
-                        )}
-                      </div>
-
-                      {recipeRows.length === 0 ? (
-                        <p className="text-xs text-[#64748B]">
-                          Belum ada komposisi bahan baku.{' '}
-                          {bahanBaku.length === 0 && 'Tambahkan bahan baku terlebih dahulu di tab Stok.'}
-                        </p>
-                      ) : (
-                        <div className="space-y-2">
-                          {recipeRows.map((row, idx) => {
-                            const selectedB = bahanBaku.find((b) => b.id === row.bahanId);
-                            return (
-                              <div key={idx} className="flex items-center gap-2">
-                                <select
-                                  value={row.bahanId}
-                                  onChange={(e) =>
-                                    setRecipeRows((prev) =>
-                                      prev.map((r, i) =>
-                                        i === idx ? { ...r, bahanId: e.target.value } : r
-                                      )
-                                    )
-                                  }
-                                  className="flex-1 px-2.5 py-1.5 bg-white border border-[#CBD9E6] rounded-lg text-xs text-[#0F172A]"
-                                >
-                                  {bahanBaku.map((b) => (
-                                    <option key={b.id} value={b.id}>
-                                      {b.nama} ({b.satuan})
-                                    </option>
-                                  ))}
-                                </select>
-                                <input
-                                  type="number"
-                                  min="0.01"
-                                  step="any"
-                                  value={row.jumlah}
-                                  onChange={(e) =>
-                                    setRecipeRows((prev) =>
-                                      prev.map((r, i) =>
-                                        i === idx ? { ...r, jumlah: e.target.value } : r
-                                      )
-                                    )
-                                  }
-                                  placeholder="Takaran"
-                                  className="w-20 px-2.5 py-1.5 bg-white border border-[#CBD9E6] rounded-lg text-xs font-mono"
-                                />
-                                <span className="text-[11px] text-[#64748B] w-10 truncate">
-                                  {selectedB?.satuan || ''}
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setRecipeRows((prev) => prev.filter((_, i) => i !== idx))
-                                  }
-                                  aria-label="Hapus baris resep"
-                                  className="p-1 text-[#64748B] hover:text-red-600"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  )}
                 </div>
 
                 {/* Add-On / Topping Selection */}

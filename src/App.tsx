@@ -6,6 +6,7 @@ import {
   Loader2,
   LogOut,
   Package,
+  QrCode,
   RefreshCw,
   Settings,
   UtensilsCrossed,
@@ -42,16 +43,48 @@ import { DashboardPage } from './components/DashboardPage';
 import { MenuPage } from './components/MenuPage';
 import { InventoryPage } from './components/InventoryPage';
 import { SettingsPage } from './components/SettingsPage';
+import { OnlineMenuPage } from './components/OnlineMenuPage';
+import { OnlineMenuView } from './components/OnlineMenuView';
 import { ToastContainer, type ToastItem, type ToastType } from './components/Toast';
 
-type NavTab = 'dashboard' | 'menus' | 'inventory' | 'settings';
+type NavTab = 'dashboard' | 'menus' | 'online-menu' | 'inventory' | 'settings';
 
 const NAV_ITEMS: { id: NavTab; label: string; shortLabel: string; icon: typeof BarChart3 }[] = [
   { id: 'dashboard', label: 'Dashboard & Laporan', shortLabel: 'Laporan', icon: BarChart3 },
   { id: 'menus', label: 'Manajemen Menu', shortLabel: 'Menu', icon: UtensilsCrossed },
+  { id: 'online-menu', label: 'Online Menu', shortLabel: 'Katalog', icon: QrCode },
   { id: 'inventory', label: 'Stok Bahan Baku', shortLabel: 'Stok', icon: Package },
   { id: 'settings', label: 'Pengaturan Toko', shortLabel: 'Toko', icon: Settings },
 ];
+
+interface PublicOnlineMenuRoute {
+  storeId: string;
+  table: string;
+}
+
+function resolvePublicOnlineMenuRoute(): PublicOnlineMenuRoute | null {
+  if (typeof window === 'undefined') return null;
+  const searchParams = new URLSearchParams(window.location.search);
+  const queryStoreId = (searchParams.get('menu') || searchParams.get('toko') || '').trim();
+  const tableParam = (searchParams.get('meja') || searchParams.get('table') || '').trim();
+  if (queryStoreId) {
+    return { storeId: queryStoreId, table: tableParam };
+  }
+
+  const hash = window.location.hash || '';
+  const hashMatch = hash.match(/^#\/menu\/([^/?#]+)/i);
+  if (hashMatch && hashMatch[1]) {
+    const hashQueryIdx = hash.indexOf('?');
+    let hashTable = tableParam;
+    if (!hashTable && hashQueryIdx >= 0) {
+      const hashParams = new URLSearchParams(hash.slice(hashQueryIdx + 1));
+      hashTable = (hashParams.get('meja') || hashParams.get('table') || '').trim();
+    }
+    return { storeId: decodeURIComponent(hashMatch[1]), table: hashTable };
+  }
+
+  return null;
+}
 
 const normalizeBahanBaku = (b: BahanBaku): BahanBaku => ({
   ...b,
@@ -146,6 +179,10 @@ const sortWasteDesc = (a: WasteLog, b: WasteLog) =>
   getSortableTimeMs(a.waktu ?? a.tanggal ?? a.created_at);
 
 export default function App() {
+  const [publicMenuRoute, setPublicMenuRoute] = useState<PublicOnlineMenuRoute | null>(() =>
+    resolvePublicOnlineMenuRoute()
+  );
+  const [previewTableParam, setPreviewTableParam] = useState<string | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [authChecking, setAuthChecking] = useState(true);
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
@@ -182,6 +219,18 @@ export default function App() {
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  useEffect(() => {
+    const handleLocationChange = () => {
+      setPublicMenuRoute(resolvePublicOnlineMenuRoute());
+    };
+    window.addEventListener('popstate', handleLocationChange);
+    window.addEventListener('hashchange', handleLocationChange);
+    return () => {
+      window.removeEventListener('popstate', handleLocationChange);
+      window.removeEventListener('hashchange', handleLocationChange);
+    };
   }, []);
 
   // Check initial session & subscribe to auth state changes
@@ -422,6 +471,16 @@ export default function App() {
 
   const storeName = profile?.nama_toko?.trim() || 'Kedai Qilo POS';
 
+  // Public customer-facing Online Menu route (?menu=<storeId> or #/menu/<storeId>)
+  if (publicMenuRoute) {
+    return (
+      <OnlineMenuView
+        storeId={publicMenuRoute.storeId}
+        initialTable={publicMenuRoute.table}
+      />
+    );
+  }
+
   if (authChecking) {
     return (
       <div className="min-h-screen bg-[#F4F8FB] flex flex-col items-center justify-center gap-3">
@@ -440,6 +499,30 @@ export default function App() {
     return (
       <>
         <AuthView onAuthSuccess={() => notify('success', 'Berhasil masuk ke Qilo Point of Sale.')} />
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
+  if (previewTableParam !== null) {
+    return (
+      <>
+        <OnlineMenuView
+          storeId={userId}
+          initialTable={previewTableParam}
+          isPreview
+          onExitPreview={() => setPreviewTableParam(null)}
+          onOrderCreated={() => fetchAllData(true, false)}
+          initialData={{
+            profile,
+            kategoriList,
+            menus,
+            addOns,
+            menuAddOns,
+            resepMenu,
+            bahanBaku,
+          }}
+        />
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       </>
     );
@@ -632,6 +715,24 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'online-menu' && (
+            <OnlineMenuPage
+              userId={userId}
+              profile={profile}
+              kategoriList={kategoriList}
+              menus={menus}
+              bahanBaku={bahanBaku}
+              resepMenu={resepMenu}
+              addOns={addOns}
+              menuAddOns={menuAddOns}
+              holdOrders={holdOrders}
+              syncing={syncing}
+              onRefresh={() => fetchAllData(true, false)}
+              onOpenPreview={(tableParam) => setPreviewTableParam(tableParam)}
+              onNotify={notify}
+            />
+          )}
+
           {activeTab === 'inventory' && (
             <InventoryPage
               userId={userId}
@@ -674,7 +775,7 @@ export default function App() {
 
       {/* Mobile Bottom Navigation */}
       <nav
-        className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-[#DCE7F0] grid grid-cols-4 px-1 py-1.5"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-[#DCE7F0] grid grid-cols-5 px-1 py-1.5"
         aria-label="Navigasi mobile"
       >
         {NAV_ITEMS.map((item) => {
