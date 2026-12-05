@@ -229,6 +229,7 @@ export function SettingsPage({
         : lebarKertas;
 
     const profileFields: Record<string, unknown> = {
+      ...(userEmail ? { email: userEmail } : {}),
       nama_pemilik: namaPemilik.trim() || null,
       nama_toko: trimmedStore,
       tagline_toko: taglineToko.trim() || null,

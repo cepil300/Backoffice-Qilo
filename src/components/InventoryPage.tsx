@@ -2,6 +2,7 @@ import { useMemo, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   ArrowUpCircle,
+  Boxes,
   Download,
   Edit3,
   History,
@@ -21,6 +22,7 @@ import {
   generateCloudId,
   generateLocalId,
   getErrorMessage,
+  normalizeBahanBakuFields,
   sesuaikanStokBahan,
   updateRecordExact,
   type BahanBaku,
@@ -51,6 +53,7 @@ interface InventoryPageProps {
 }
 
 const UNIT_SUGGESTIONS = ['gram', 'ml', 'kg', 'liter', 'pcs', 'pack', 'botol', 'kaleng'];
+const PACKAGING_SUGGESTIONS = ['Botol', 'Pack', 'Dus', 'Karton', 'Kaleng', 'Box', 'Pouch'];
 
 interface BahanFormState {
   id: string | null;
@@ -58,7 +61,14 @@ interface BahanFormState {
   local_id: number | null;
   nama: string;
   satuan: string;
-  stok: string;
+  pakai_kemasan: boolean;
+  nama_kemasan: string;
+  isi_per_kemasan: string;
+  qty_beli: string;
+  total_harga_beli: string;
+  stok_curah: string;
+  curah_cost_mode: 'total' | 'unit';
+  total_harga_curah: string;
   harga_modal_satuan: string;
 }
 
@@ -68,9 +78,24 @@ const EMPTY_BAHAN: BahanFormState = {
   local_id: null,
   nama: '',
   satuan: 'gram',
-  stok: '',
+  pakai_kemasan: false,
+  nama_kemasan: '',
+  isi_per_kemasan: '1000',
+  qty_beli: '1',
+  total_harga_beli: '',
+  stok_curah: '',
+  curah_cost_mode: 'total',
+  total_harga_curah: '',
   harga_modal_satuan: '',
 };
+
+function formatRupiahPrecise(amount: number | null | undefined): string {
+  const num = Number(amount ?? 0);
+  if (!Number.isFinite(num)) return 'Rp 0';
+  const sign = num < 0 ? '-' : '';
+  const rounded = Math.round(Math.abs(num) * 100) / 100;
+  return `${sign}Rp ${rounded.toLocaleString('id-ID', { maximumFractionDigits: 2 })}`;
+}
 
 function getLogDelta(log: LogStok): number {
   return Number(log.jumlah_perubahan ?? log.perubahan ?? 0);
@@ -86,6 +111,37 @@ function getLogNote(log: LogStok): string {
 
 function getLogTime(log: LogStok): number {
   return getSortableTimeMs(log.waktu ?? log.tanggal ?? log.created_at);
+}
+
+function findBahanForLog(log: LogStok, list: BahanBaku[]): BahanBaku | undefined {
+  const logLocalId = log.bahan_local_id ?? log.bahan_baku_local_id ?? null;
+  return list.find(
+    (b) =>
+      (Boolean(log.bahan_id) && (b.id === log.bahan_id || b.cloud_id === log.bahan_id)) ||
+      (logLocalId !== null && logLocalId !== undefined && b.local_id === logLocalId) ||
+      (Boolean(log.nama_item) &&
+        (b.nama || '').trim().toLowerCase() === (log.nama_item || '').trim().toLowerCase())
+  );
+}
+
+function formatLogQuantityDisplay(
+  log: LogStok,
+  bahanList: BahanBaku[]
+): { baseText: string; packagingText: string | null } {
+  const delta = getLogDelta(log);
+  const matchedBahan = findBahanForLog(log, bahanList);
+  const satuan = (log.satuan || matchedBahan?.satuan || '').trim();
+  const baseText = `${delta >= 0 ? '+' : ''}${formatNumber(delta)}${satuan ? ` ${satuan}` : ''}`;
+
+  const qtyKemasan = Number(log.qty_kemasan ?? 0);
+  const isiPerKemasan = Number(log.isi_per_kemasan ?? 0);
+  if (Number.isFinite(qtyKemasan) && qtyKemasan > 0 && Number.isFinite(isiPerKemasan) && isiPerKemasan > 0) {
+    const namaKemasan = (matchedBahan?.nama_kemasan || '').trim() || 'Kemasan';
+    const packagingText = `${formatNumber(qtyKemasan)} ${namaKemasan} @ ${formatNumber(isiPerKemasan)}${satuan ? ` ${satuan}` : ''}`;
+    return { baseText, packagingText };
+  }
+
+  return { baseText, packagingText: null };
 }
 
 export function InventoryPage({
@@ -109,8 +165,10 @@ export function InventoryPage({
 
   // Restock Cepat modal
   const [restockTarget, setRestockTarget] = useState<BahanBaku | null>(null);
-  const [tambahStok, setTambahStok] = useState('');
-  const [hargaBeliBaru, setHargaBeliBaru] = useState('');
+  const [restockPakaiKemasan, setRestockPakaiKemasan] = useState(false);
+  const [restockQtyKemasan, setRestockQtyKemasan] = useState('');
+  const [restockQtyLangsung, setRestockQtyLangsung] = useState('');
+  const [restockTotalHargaBeli, setRestockTotalHargaBeli] = useState('');
   const [catatKasKulakan, setCatatKasKulakan] = useState(false);
   const [savingRestock, setSavingRestock] = useState(false);
 
@@ -139,7 +197,8 @@ export function InventoryPage({
       if (!q) return true;
       return (
         (item.nama || '').toLowerCase().includes(q) ||
-        (item.satuan || '').toLowerCase().includes(q)
+        (item.satuan || '').toLowerCase().includes(q) ||
+        (item.pakai_kemasan && (item.nama_kemasan || '').toLowerCase().includes(q))
       );
     });
   }, [bahanBaku, searchQuery, stockFilter]);
@@ -164,6 +223,60 @@ export function InventoryPage({
     return [...bahanNeg, ...menuNeg];
   }, [bahanBaku, menus]);
 
+  const formPreview = useMemo(() => {
+    const satuanLabel = form.satuan.trim() || 'pcs';
+    if (form.pakai_kemasan) {
+      const isiParsed = Number(form.isi_per_kemasan);
+      const isiValid = Number.isFinite(isiParsed) && isiParsed > 0;
+      const isi = isiValid ? isiParsed : 1;
+      const qtyParsed = Number(form.qty_beli);
+      const qty = Number.isFinite(qtyParsed) ? qtyParsed : 0;
+      const totalHarga = Math.max(0, Number(form.total_harga_beli) || 0);
+      const totalStok = qty * isi;
+      const modalSatuan =
+        totalStok > 0 ? Math.max(0, Number((totalHarga / totalStok).toFixed(2))) : 0;
+
+      return {
+        satuanLabel,
+        isi,
+        isiValid,
+        qty,
+        totalStok,
+        totalHarga,
+        modalSatuan,
+      };
+    }
+
+    const stokParsed = Number(form.stok_curah);
+    const totalStok = Number.isFinite(stokParsed) ? stokParsed : 0;
+    if (form.curah_cost_mode === 'total') {
+      const totalHarga = Math.max(0, Number(form.total_harga_curah) || 0);
+      const modalSatuan =
+        totalStok > 0 ? Math.max(0, Number((totalHarga / totalStok).toFixed(2))) : 0;
+      return {
+        satuanLabel,
+        isi: 1,
+        isiValid: true,
+        qty: totalStok,
+        totalStok,
+        totalHarga,
+        modalSatuan,
+      };
+    }
+
+    const unitCost = Math.max(0, Number(form.harga_modal_satuan) || 0);
+    const modalSatuan = Number(unitCost.toFixed(2));
+    return {
+      satuanLabel,
+      isi: 1,
+      isiValid: true,
+      qty: totalStok,
+      totalStok,
+      totalHarga: Math.max(0, totalStok * modalSatuan),
+      modalSatuan,
+    };
+  }, [form]);
+
   const handleExportStockCsv = () => {
     const produkJadi = menus.filter((m) => m.is_produk_jadi || m.pakai_resep === false);
     if (bahanBaku.length === 0 && produkJadi.length === 0) {
@@ -176,6 +289,7 @@ export function InventoryPage({
       'Nama Item',
       'Sisa Stok',
       'Satuan',
+      'Mode Kemasan',
       'Harga Modal / Satuan (Rp)',
       'Nilai Aset (Rp)',
       'Status Stok',
@@ -185,6 +299,10 @@ export function InventoryPage({
     for (const item of bahanBaku) {
       const stok = Number(item.stok ?? 0);
       const modal = Number(item.harga_modal_satuan ?? 0);
+      const kemasanInfo =
+        item.pakai_kemasan && item.isi_per_kemasan > 1
+          ? `1 ${item.nama_kemasan || 'Kemasan'} = ${formatNumber(item.isi_per_kemasan)} ${item.satuan}`
+          : 'Curah / Satuan Dasar';
       const status =
         stok < 0
           ? 'Stok Minus (Selisih Offline)'
@@ -196,6 +314,7 @@ export function InventoryPage({
         item.nama,
         stok,
         item.satuan || 'unit',
+        kemasanInfo,
         modal,
         Math.round(stok * modal),
         status,
@@ -212,6 +331,7 @@ export function InventoryPage({
         m.nama,
         stok,
         'pcs',
+        'Produk Jadi',
         hpp,
         Math.round(stok * hpp),
         status,
@@ -234,22 +354,27 @@ export function InventoryPage({
       'Nama Item',
       'Jenis Aktivitas',
       'Perubahan',
+      'Detail Kemasan',
       'Stok Sebelum',
       'Stok Sesudah',
       'Oleh',
       'Catatan',
     ];
 
-    const rows = logStok.map((log) => [
-      formatDateTime(getLogTime(log)),
-      log.nama_item || '-',
-      getLogActivity(log),
-      getLogDelta(log),
-      log.stok_sebelum ?? '-',
-      log.stok_sesudah ?? '-',
-      log.oleh || '-',
-      getLogNote(log),
-    ]);
+    const rows = logStok.map((log) => {
+      const qtyDisplay = formatLogQuantityDisplay(log, bahanBaku);
+      return [
+        formatDateTime(getLogTime(log)),
+        log.nama_item || '-',
+        getLogActivity(log),
+        qtyDisplay.baseText,
+        qtyDisplay.packagingText || '-',
+        log.stok_sebelum ?? '-',
+        log.stok_sesudah ?? '-',
+        log.oleh || '-',
+        getLogNote(log),
+      ];
+    });
 
     const stamp = new Date().toISOString().slice(0, 10);
     downloadCsv(`log-pergerakan-stok-qilo-${stamp}.csv`, headers, rows);
@@ -262,22 +387,86 @@ export function InventoryPage({
   };
 
   const openEditModal = (item: BahanBaku) => {
+    const normalizedPkg = normalizeBahanBakuFields(item);
+    const currentStok = Number(item.stok ?? 0);
+    const currentCost = Math.max(0, Number(item.harga_modal_satuan ?? 0));
+    const isi = normalizedPkg.isi_per_kemasan > 0 ? normalizedPkg.isi_per_kemasan : 1;
+    const qtyFromStok = Number((currentStok / isi).toFixed(4));
+    const totalNilai = Math.max(0, Math.round(currentStok * currentCost));
+
     setForm({
       id: item.id,
       cloud_id: item.cloud_id ?? null,
       local_id: item.local_id ?? null,
       nama: item.nama || '',
       satuan: item.satuan || 'gram',
-      stok: String(item.stok ?? 0),
-      harga_modal_satuan: String(item.harga_modal_satuan ?? 0),
+      pakai_kemasan: normalizedPkg.pakai_kemasan,
+      nama_kemasan: normalizedPkg.pakai_kemasan ? normalizedPkg.nama_kemasan : '',
+      isi_per_kemasan: String(normalizedPkg.pakai_kemasan ? isi : 1000),
+      qty_beli: String(qtyFromStok),
+      total_harga_beli: String(totalNilai),
+      stok_curah: String(currentStok),
+      curah_cost_mode: 'unit',
+      total_harga_curah: String(totalNilai),
+      harga_modal_satuan: String(currentCost),
     });
     setFormOpen(true);
   };
 
+  const handleToggleFormKemasan = (nextChecked: boolean) => {
+    setForm((prev) => {
+      if (nextChecked === prev.pakai_kemasan) return prev;
+      if (nextChecked) {
+        const isiNum = Number(prev.isi_per_kemasan);
+        const isi = Number.isFinite(isiNum) && isiNum > 0 ? isiNum : 1000;
+        const curahStok = Number(prev.stok_curah);
+        const hasCurahStok = prev.stok_curah.trim() !== '' && Number.isFinite(curahStok);
+        const derivedQty = hasCurahStok ? String(Number((curahStok / isi).toFixed(4))) : prev.qty_beli || '1';
+        const curahTotal =
+          prev.curah_cost_mode === 'total'
+            ? prev.total_harga_curah
+            : hasCurahStok && Number(prev.harga_modal_satuan) > 0
+              ? String(Math.round(curahStok * Number(prev.harga_modal_satuan)))
+              : prev.total_harga_beli;
+
+        return {
+          ...prev,
+          pakai_kemasan: true,
+          isi_per_kemasan: String(isi),
+          qty_beli: derivedQty,
+          total_harga_beli: curahTotal || prev.total_harga_beli,
+        };
+      }
+
+      // Switching OFF -> Curah
+      const isiNum = Number(prev.isi_per_kemasan);
+      const isi = Number.isFinite(isiNum) && isiNum > 0 ? isiNum : 1;
+      const qtyNum = Number(prev.qty_beli);
+      const hasQty = prev.qty_beli.trim() !== '' && Number.isFinite(qtyNum);
+      const derivedStok = hasQty ? qtyNum * isi : Number(prev.stok_curah) || 0;
+      const totalHarga = Number(prev.total_harga_beli) || 0;
+      const derivedUnitCost =
+        derivedStok > 0 && totalHarga > 0
+          ? String(Number((totalHarga / derivedStok).toFixed(2)))
+          : prev.harga_modal_satuan;
+
+      return {
+        ...prev,
+        pakai_kemasan: false,
+        stok_curah: hasQty ? String(derivedStok) : prev.stok_curah,
+        total_harga_curah: prev.total_harga_beli || prev.total_harga_curah,
+        harga_modal_satuan: derivedUnitCost,
+      };
+    });
+  };
+
   const openRestockModal = (item: BahanBaku) => {
+    const normalizedPkg = normalizeBahanBakuFields(item);
     setRestockTarget(item);
-    setTambahStok('');
-    setHargaBeliBaru(String(item.harga_modal_satuan ?? 0));
+    setRestockPakaiKemasan(normalizedPkg.pakai_kemasan);
+    setRestockQtyKemasan('');
+    setRestockQtyLangsung('');
+    setRestockTotalHargaBeli('');
     setCatatKasKulakan(false);
   };
 
@@ -285,14 +474,25 @@ export function InventoryPage({
     e.preventDefault();
     const nama = form.nama.trim();
     const satuan = form.satuan.trim() || 'pcs';
-    const parsedStok = Number(form.stok);
-    const stok = Number.isFinite(parsedStok) ? parsedStok : 0;
-    const hargaModal = Math.max(0, Math.round(Number(form.harga_modal_satuan) || 0));
 
     if (!nama) {
       onNotify('error', 'Nama bahan baku tidak boleh kosong.');
       return;
     }
+
+    if (form.pakai_kemasan && !formPreview.isiValid) {
+      onNotify('error', 'Isi per kemasan harus lebih dari 0.');
+      return;
+    }
+
+    const pkgFields = normalizeBahanBakuFields({
+      pakai_kemasan: form.pakai_kemasan,
+      nama_kemasan: form.nama_kemasan,
+      isi_per_kemasan: form.pakai_kemasan ? formPreview.isi : 1,
+    });
+
+    const stok = Number.isFinite(formPreview.totalStok) ? formPreview.totalStok : 0;
+    const hargaModal = Math.max(0, formPreview.modalSatuan);
 
     setSavingForm(true);
     try {
@@ -303,8 +503,9 @@ export function InventoryPage({
       const nowIso = new Date().toISOString();
 
       if (form.id) {
+        const existingStok = Number(existingItem?.stok ?? 0);
         const stockChanged =
-          Boolean(existingItem) && stok !== Number(existingItem?.stok ?? 0);
+          Boolean(existingItem) && Math.abs(stok - existingStok) > 1e-6;
 
         const updatePayload: Record<string, unknown> = {
           cloud_id: cloudId,
@@ -312,10 +513,13 @@ export function InventoryPage({
           nama,
           satuan,
           harga_modal_satuan: hargaModal,
+          pakai_kemasan: pkgFields.pakai_kemasan,
+          nama_kemasan: pkgFields.nama_kemasan,
+          isi_per_kemasan: pkgFields.isi_per_kemasan,
           updated_at: nowIso,
         };
         if (!stockChanged) {
-          updatePayload.stok = stok;
+          updatePayload.stok = existingItem ? existingStok : stok;
         }
 
         const updatedRow = await updateRecordExact(
@@ -330,7 +534,7 @@ export function InventoryPage({
         );
 
         if (stockChanged && existingItem) {
-          const delta = stok - Number(existingItem.stok ?? 0);
+          const delta = stok - existingStok;
           await sesuaikanStokBahan({
             userId,
             bahanId: String(updatedRow.id || form.id),
@@ -350,6 +554,9 @@ export function InventoryPage({
           satuan,
           stok,
           harga_modal_satuan: hargaModal,
+          pakai_kemasan: pkgFields.pakai_kemasan,
+          nama_kemasan: pkgFields.nama_kemasan,
+          isi_per_kemasan: pkgFields.isi_per_kemasan,
           updated_at: nowIso,
         });
       }
@@ -371,29 +578,67 @@ export function InventoryPage({
 
   const restockPreview = useMemo(() => {
     if (!restockTarget) return null;
-    const oldStock = Number(restockTarget.stok ?? 0);
-    const oldCost = Math.max(0, Number(restockTarget.harga_modal_satuan ?? 0));
-    const addedStock = Math.max(0, Number(tambahStok) || 0);
-    const newUnitCost = Math.max(0, Number(hargaBeliBaru) || 0);
+    const pkg = normalizeBahanBakuFields(restockTarget);
+    const stokLama = Number(restockTarget.stok ?? 0);
+    const hargaModalLama = Math.max(0, Number(restockTarget.harga_modal_satuan ?? 0));
+    const isiPerKemasan = pkg.isi_per_kemasan > 0 ? pkg.isi_per_kemasan : 1;
+    const namaKemasan = pkg.nama_kemasan || 'Kemasan';
 
-    const nextStock = oldStock + addedStock;
-    const avgCost =
-      oldStock > 0 && nextStock > 0
-        ? Math.round((oldStock * oldCost + addedStock * newUnitCost) / nextStock)
-        : Math.round(newUnitCost);
-    const totalKulakan = Math.round(addedStock * newUnitCost);
+    const qtyKemasan = Math.max(0, Number(restockQtyKemasan) || 0);
+    const qtyLangsung = Math.max(0, Number(restockQtyLangsung) || 0);
+    const totalHargaBeliBaru = Math.max(0, Number(restockTotalHargaBeli) || 0);
 
-    return { oldStock, oldCost, addedStock, nextStock, avgCost, totalKulakan };
-  }, [restockTarget, tambahStok, hargaBeliBaru]);
+    const totalStokMasuk = restockPakaiKemasan ? qtyKemasan * isiPerKemasan : qtyLangsung;
+    const stokLamaEfektif = Math.max(0, stokLama);
+    const wacRaw =
+      totalStokMasuk > 0
+        ? (stokLamaEfektif * hargaModalLama + totalHargaBeliBaru) /
+          (stokLamaEfektif + totalStokMasuk)
+        : hargaModalLama;
+    const wacBaru = Math.max(0, Number(wacRaw.toFixed(2)));
+    const stokBaru = stokLama + totalStokMasuk;
+    const modalMasukSatuan =
+      totalStokMasuk > 0 ? Math.max(0, Number((totalHargaBeliBaru / totalStokMasuk).toFixed(2))) : 0;
+
+    return {
+      isItemPakaiKemasan: pkg.pakai_kemasan,
+      stokLama,
+      hargaModalLama,
+      isiPerKemasan,
+      namaKemasan,
+      qtyKemasan,
+      qtyLangsung,
+      totalHargaBeliBaru,
+      totalStokMasuk,
+      wacBaru,
+      stokBaru,
+      modalMasukSatuan,
+    };
+  }, [
+    restockTarget,
+    restockPakaiKemasan,
+    restockQtyKemasan,
+    restockQtyLangsung,
+    restockTotalHargaBeli,
+  ]);
 
   const handleSaveRestock = async (e: FormEvent) => {
     e.preventDefault();
     if (!restockTarget || !restockPreview) return;
 
-    if (restockPreview.addedStock <= 0) {
-      onNotify('error', 'Jumlah tambahan stok harus lebih dari 0.');
+    if (restockPreview.totalStokMasuk <= 0) {
+      onNotify(
+        'error',
+        restockPakaiKemasan
+          ? `Qty beli ${restockPreview.namaKemasan} harus lebih dari 0.`
+          : 'Jumlah tambahan stok harus lebih dari 0.'
+      );
       return;
     }
+
+    const logNote = restockPakaiKemasan
+      ? `Kulakan ${formatNumber(restockPreview.qtyKemasan)} ${restockPreview.namaKemasan} (@ ${formatNumber(restockPreview.isiPerKemasan)} ${restockTarget.satuan})`
+      : `Kulakan ${restockTarget.nama} (+${formatNumber(restockPreview.totalStokMasuk)} ${restockTarget.satuan})`;
 
     setSavingRestock(true);
     try {
@@ -401,19 +646,25 @@ export function InventoryPage({
       await sesuaikanStokBahan({
         userId,
         bahanId: restockTarget.id,
-        delta: restockPreview.addedStock,
-        hargaModalBaru: restockPreview.avgCost,
+        delta: restockPreview.totalStokMasuk,
+        hargaModalBaru: restockPreview.wacBaru,
+        qtyKemasan: restockPakaiKemasan ? restockPreview.qtyKemasan : null,
+        isiPerKemasan: restockPakaiKemasan ? restockPreview.isiPerKemasan : null,
         cloudId: restockCloudId,
-        keterangan: `Restock kulakan "${restockTarget.nama}" dari Web Backoffice`,
+        keterangan: logNote,
       });
 
-      if (catatKasKulakan && restockPreview.totalKulakan > 0) {
+      if (catatKasKulakan && restockPreview.totalHargaBeliBaru > 0) {
+        const kasNote = restockPakaiKemasan
+          ? `Kulakan ${restockTarget.nama} (${formatNumber(restockPreview.qtyKemasan)} ${restockPreview.namaKemasan} @ ${formatNumber(restockPreview.isiPerKemasan)} ${restockTarget.satuan})`
+          : `Kulakan ${restockTarget.nama} (+${formatNumber(restockPreview.totalStokMasuk)} ${restockTarget.satuan})`;
+
         try {
           await catatPengeluaranKas({
             userId,
             kategori: 'BAHAN',
-            keterangan: `Kulakan ${restockTarget.nama} (+${formatNumber(restockPreview.addedStock)} ${restockTarget.satuan})`,
-            jumlah: restockPreview.totalKulakan,
+            keterangan: kasNote,
+            jumlah: Math.round(restockPreview.totalHargaBeliBaru),
             oleh: 'Owner (Backoffice)',
             waktu: Date.now(),
             cloudId: generateCloudId(),
@@ -427,7 +678,7 @@ export function InventoryPage({
       await onRefresh();
       onNotify(
         'success',
-        `Stok "${restockTarget.nama}" bertambah +${formatNumber(restockPreview.addedStock)} ${restockTarget.satuan} secara atomik.`
+        `Stok "${restockTarget.nama}" bertambah +${formatNumber(restockPreview.totalStokMasuk)} ${restockTarget.satuan}.`
       );
       setRestockTarget(null);
     } catch (err: unknown) {
@@ -474,7 +725,7 @@ export function InventoryPage({
             Inventory Stok Bahan Baku
           </h1>
           <p className="text-sm text-[#475569] mt-1">
-            Pantau sisa bahan baku, nilai aset inventori, restock cepat, dan ekspor laporan stok CSV.
+            Pantau sisa bahan baku, konversi kemasan, kulakan WAC, nilai aset inventori, dan ekspor laporan stok CSV.
           </p>
         </div>
 
@@ -566,7 +817,7 @@ export function InventoryPage({
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Cari nama bahan baku atau satuan..."
+            placeholder="Cari nama bahan baku, satuan, atau kemasan..."
             className="w-full pl-10 pr-4 py-2 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
           />
         </div>
@@ -644,11 +895,14 @@ export function InventoryPage({
                   const nilaiAset = stok * hargaModal;
                   const low = isLowStock(stok, item.satuan);
                   const threshold = getLowStockThreshold(item.satuan);
+                  const pkg = normalizeBahanBakuFields(item);
+                  const showPkgInfo = pkg.pakai_kemasan && pkg.isi_per_kemasan > 1;
+                  const sisaKemasan = (stok / pkg.isi_per_kemasan).toFixed(1);
 
                   return (
                     <tr key={item.id} className="hover:bg-[#F4F8FB] transition-colors">
                       <td className="py-3.5 px-5 font-semibold text-[#0F172A] whitespace-nowrap">
-                        {item.nama}
+                        <div>{item.nama}</div>
                       </td>
                       <td className="py-3.5 px-4 whitespace-nowrap">
                         <div className="flex flex-wrap items-center gap-2.5">
@@ -673,9 +927,17 @@ export function InventoryPage({
                             </span>
                           )}
                         </div>
+                        {showPkgInfo && (
+                          <div className="mt-1 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#F4F8FB] border border-[#DCE7F0] text-[11px] font-medium text-[#475569]">
+                            <Boxes className="w-3 h-3 text-[#00A2E8] shrink-0" />
+                            <span>
+                              1 {pkg.nama_kemasan} = {formatNumber(pkg.isi_per_kemasan)} {item.satuan} • Sisa ≈ {sisaKemasan} {pkg.nama_kemasan}
+                            </span>
+                          </div>
+                        )}
                       </td>
                       <td className="py-3.5 px-4 text-right font-mono tabular-nums text-[#475569] whitespace-nowrap">
-                        {formatRupiah(hargaModal)} / {item.satuan}
+                        {formatRupiahPrecise(hargaModal)} / {item.satuan}
                       </td>
                       <td className="py-3.5 px-4 text-right font-mono tabular-nums font-semibold text-[#0F172A] whitespace-nowrap">
                         {formatRupiah(nilaiAset)}
@@ -748,6 +1010,7 @@ export function InventoryPage({
               const delta = getLogDelta(log);
               const ts = getLogTime(log);
               const activity = getLogActivity(log);
+              const qtyDisplay = formatLogQuantityDisplay(log, bahanBaku);
               return (
                 <div
                   key={log.id}
@@ -767,7 +1030,7 @@ export function InventoryPage({
                       {log.oleh ? ` · Oleh: ${log.oleh}` : ''}
                     </span>
                   </div>
-                  <div className="flex items-center gap-4 shrink-0">
+                  <div className="flex flex-wrap items-center gap-3 sm:gap-4 shrink-0">
                     {log.stok_sebelum !== undefined &&
                       log.stok_sebelum !== null &&
                       log.stok_sesudah !== undefined &&
@@ -781,7 +1044,12 @@ export function InventoryPage({
                         delta >= 0 ? 'text-emerald-700' : 'text-red-600'
                       }`}
                     >
-                      {delta >= 0 ? `+${formatNumber(delta)}` : formatNumber(delta)}
+                      {qtyDisplay.baseText}
+                      {qtyDisplay.packagingText && (
+                        <span className="ml-1.5 font-sans text-xs font-medium text-[#475569]">
+                          ({qtyDisplay.packagingText})
+                        </span>
+                      )}
                     </span>
                     {ts > 0 && (
                       <span className="font-mono text-[#64748B]">{formatDateTime(ts)}</span>
@@ -802,8 +1070,8 @@ export function InventoryPage({
           aria-modal="true"
           aria-labelledby="bahan-modal-title"
         >
-          <div className="w-full max-w-md bg-white border border-[#DCE7F0] rounded-2xl shadow-xl overflow-hidden">
-            <div className="flex items-center justify-between px-6 py-4 border-b border-[#E6EEF5]">
+          <div className="w-full max-w-lg bg-white border border-[#DCE7F0] rounded-2xl shadow-xl overflow-hidden max-h-[92vh] flex flex-col">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-[#E6EEF5] shrink-0">
               <h2 id="bahan-modal-title" className="text-lg font-bold text-[#0F172A]">
                 {form.id ? 'Edit Bahan Baku' : 'Tambah Bahan Baku'}
               </h2>
@@ -818,42 +1086,26 @@ export function InventoryPage({
               </button>
             </div>
 
-            <form onSubmit={handleSaveBahan}>
+            <form onSubmit={handleSaveBahan} className="flex-1 overflow-y-auto">
               <div className="p-6 space-y-4">
-                <div>
-                  <label htmlFor="bahan-nama" className="block text-sm font-medium text-[#0F172A] mb-1.5">
-                    Nama Bahan Baku
-                  </label>
-                  <input
-                    id="bahan-nama"
-                    type="text"
-                    required
-                    value={form.nama}
-                    onChange={(e) => setForm((f) => ({ ...f, nama: e.target.value }))}
-                    placeholder="Contoh: Biji Kopi Arabika House Blend"
-                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                  />
-                </div>
-
-                <div className="grid grid-cols-2 gap-4">
-                  <div>
-                    <label htmlFor="bahan-stok" className="block text-sm font-medium text-[#0F172A] mb-1.5">
-                      Stok Saat Ini
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div className="sm:col-span-2">
+                    <label htmlFor="bahan-nama" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                      Nama Bahan Baku
                     </label>
                     <input
-                      id="bahan-stok"
-                      type="number"
-                      step="any"
+                      id="bahan-nama"
+                      type="text"
                       required
-                      value={form.stok}
-                      onChange={(e) => setForm((f) => ({ ...f, stok: e.target.value }))}
-                      placeholder="1000"
-                      className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                      value={form.nama}
+                      onChange={(e) => setForm((f) => ({ ...f, nama: e.target.value }))}
+                      placeholder="Contoh: Sirup Vanilla / Susu UHT"
+                      className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
                     />
                   </div>
                   <div>
                     <label htmlFor="bahan-satuan" className="block text-sm font-medium text-[#0F172A] mb-1.5">
-                      Satuan
+                      Satuan Dasar
                     </label>
                     <input
                       id="bahan-satuan"
@@ -862,7 +1114,7 @@ export function InventoryPage({
                       required
                       value={form.satuan}
                       onChange={(e) => setForm((f) => ({ ...f, satuan: e.target.value }))}
-                      placeholder="gram"
+                      placeholder="ml / gram"
                       className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
                     />
                     <datalist id="unit-suggestions">
@@ -873,27 +1125,205 @@ export function InventoryPage({
                   </div>
                 </div>
 
-                <div>
-                  <label htmlFor="bahan-harga" className="block text-sm font-medium text-[#0F172A] mb-1.5">
-                    Harga Modal per {form.satuan || 'Satuan'} (Rp)
-                  </label>
-                  <input
-                    id="bahan-harga"
-                    type="number"
-                    min="0"
-                    step="1"
-                    required
-                    value={form.harga_modal_satuan}
-                    onChange={(e) =>
-                      setForm((f) => ({ ...f, harga_modal_satuan: e.target.value }))
-                    }
-                    placeholder="250"
-                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                  />
+                {/* Toggle Switch: Beli per Kemasan */}
+                <div className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-[#F4F8FB] border border-[#DCE7F0]">
+                  <div className="min-w-0">
+                    <span className="text-sm font-semibold text-[#0F172A] block">
+                      Beli per Kemasan (Botol / Pack / Dus)
+                    </span>
+                    <span className="text-xs text-[#64748B] block mt-0.5">
+                      {form.pakai_kemasan
+                        ? 'Aktif: stok & modal otomatis dikonversi dari qty kemasan ke satuan dasar.'
+                        : 'Nonaktif: input langsung stok & modal dalam satuan dasar (curah/timbangan).'}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={form.pakai_kemasan}
+                    aria-label="Beli per Kemasan"
+                    onClick={() => handleToggleFormKemasan(!form.pakai_kemasan)}
+                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-[#00A2E8] focus:ring-offset-2 ${
+                      form.pakai_kemasan ? 'bg-[#00A2E8]' : 'bg-[#CBD5E1]'
+                    }`}
+                  >
+                    <span
+                      className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition-transform ${
+                        form.pakai_kemasan ? 'translate-x-5' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {form.pakai_kemasan ? (
+                  <div className="space-y-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label htmlFor="bahan-nama-kemasan" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                          Nama Kemasan <span className="text-xs font-normal text-[#64748B]">(opsional)</span>
+                        </label>
+                        <input
+                          id="bahan-nama-kemasan"
+                          type="text"
+                          list="packaging-suggestions"
+                          value={form.nama_kemasan}
+                          onChange={(e) => setForm((f) => ({ ...f, nama_kemasan: e.target.value }))}
+                          placeholder="Botol / Pack / Dus"
+                          className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                        />
+                        <datalist id="packaging-suggestions">
+                          {PACKAGING_SUGGESTIONS.map((p) => (
+                            <option key={p} value={p} />
+                          ))}
+                        </datalist>
+                      </div>
+                      <div>
+                        <label htmlFor="bahan-isi-kemasan" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                          Isi per {form.nama_kemasan.trim() || 'Kemasan'} ({formPreview.satuanLabel})
+                        </label>
+                        <input
+                          id="bahan-isi-kemasan"
+                          type="number"
+                          min="0.01"
+                          step="any"
+                          required
+                          value={form.isi_per_kemasan}
+                          onChange={(e) => setForm((f) => ({ ...f, isi_per_kemasan: e.target.value }))}
+                          placeholder="1000"
+                          className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label htmlFor="bahan-qty-beli" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                          Qty Beli ({form.nama_kemasan.trim() || 'Kemasan'})
+                        </label>
+                        <input
+                          id="bahan-qty-beli"
+                          type="number"
+                          step="any"
+                          required
+                          value={form.qty_beli}
+                          onChange={(e) => setForm((f) => ({ ...f, qty_beli: e.target.value }))}
+                          placeholder="1"
+                          className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="bahan-total-harga" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                          Total Harga Beli (Rp)
+                        </label>
+                        <input
+                          id="bahan-total-harga"
+                          type="number"
+                          min="0"
+                          step="1"
+                          required
+                          value={form.total_harga_beli}
+                          onChange={(e) => setForm((f) => ({ ...f, total_harga_beli: e.target.value }))}
+                          placeholder="30000"
+                          className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label htmlFor="bahan-stok" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                          {form.id ? `Stok Saat Ini (${formPreview.satuanLabel})` : `Stok Awal (${formPreview.satuanLabel})`}
+                        </label>
+                        <input
+                          id="bahan-stok"
+                          type="number"
+                          step="any"
+                          required
+                          value={form.stok_curah}
+                          onChange={(e) => setForm((f) => ({ ...f, stok_curah: e.target.value }))}
+                          placeholder="1000"
+                          className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                        />
+                      </div>
+
+                      <div>
+                        <div className="flex items-center justify-between mb-1.5">
+                          <label
+                            htmlFor="bahan-harga-curah"
+                            className="block text-sm font-medium text-[#0F172A]"
+                          >
+                            {form.curah_cost_mode === 'total'
+                              ? 'Total Harga Beli Awal (Rp)'
+                              : `Harga Modal / ${formPreview.satuanLabel} (Rp)`}
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setForm((f) => ({
+                                ...f,
+                                curah_cost_mode: f.curah_cost_mode === 'total' ? 'unit' : 'total',
+                              }))
+                            }
+                            className="text-[11px] font-semibold text-[#0077AD] hover:underline"
+                          >
+                            {form.curah_cost_mode === 'total' ? 'Isi Modal/Satuan' : 'Isi Total Beli'}
+                          </button>
+                        </div>
+
+                        {form.curah_cost_mode === 'total' ? (
+                          <input
+                            id="bahan-harga-curah"
+                            type="number"
+                            min="0"
+                            step="1"
+                            required
+                            value={form.total_harga_curah}
+                            onChange={(e) =>
+                              setForm((f) => ({ ...f, total_harga_curah: e.target.value }))
+                            }
+                            placeholder="25000"
+                            className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                          />
+                        ) : (
+                          <input
+                            id="bahan-harga-curah"
+                            type="number"
+                            min="0"
+                            step="any"
+                            required
+                            value={form.harga_modal_satuan}
+                            onChange={(e) =>
+                              setForm((f) => ({ ...f, harga_modal_satuan: e.target.value }))
+                            }
+                            placeholder="250"
+                            className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                          />
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Real-time Calculation Preview Box */}
+                <div className="p-3.5 rounded-xl bg-[#E8F7FE]/70 border border-[#CBEAF9] space-y-1.5 text-sm">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-xs font-medium text-[#475569]">Total Stok Tercatat</span>
+                    <span className="font-mono tabular-nums font-bold text-[#0F172A]">
+                      {formatNumber(formPreview.totalStok)} {formPreview.satuanLabel}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-xs font-medium text-[#475569]">Modal Satuan</span>
+                    <span className="font-mono tabular-nums font-bold text-[#0077AD]">
+                      {formatRupiahPrecise(formPreview.modalSatuan)} / {formPreview.satuanLabel}
+                    </span>
+                  </div>
                 </div>
               </div>
 
-              <div className="px-6 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5] flex items-center justify-end gap-2.5">
+              <div className="px-6 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5] flex items-center justify-end gap-2.5 shrink-0">
                 <button
                   type="button"
                   onClick={() => setFormOpen(false)}
@@ -916,7 +1346,7 @@ export function InventoryPage({
         </div>
       )}
 
-      {/* Restock Cepat Modal */}
+      {/* Restock Cepat / Kulakan Modal */}
       {restockTarget && restockPreview && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px]"
@@ -924,11 +1354,11 @@ export function InventoryPage({
           aria-modal="true"
           aria-labelledby="restock-modal-title"
         >
-          <div className="w-full max-w-md bg-white border border-[#DCE7F0] rounded-2xl shadow-xl overflow-hidden">
-            <div className="flex items-start justify-between gap-4 px-6 py-4 border-b border-[#E6EEF5]">
+          <div className="w-full max-w-md bg-white border border-[#DCE7F0] rounded-2xl shadow-xl overflow-hidden max-h-[92vh] flex flex-col">
+            <div className="flex items-start justify-between gap-4 px-6 py-4 border-b border-[#E6EEF5] shrink-0">
               <div>
                 <h2 id="restock-modal-title" className="text-lg font-bold text-[#0F172A]">
-                  Restock Cepat
+                  Restock / Kulakan
                 </h2>
                 <p className="text-xs text-[#475569] mt-0.5">{restockTarget.nama}</p>
               </div>
@@ -943,43 +1373,108 @@ export function InventoryPage({
               </button>
             </div>
 
-            <form onSubmit={handleSaveRestock}>
+            <form onSubmit={handleSaveRestock} className="flex-1 overflow-y-auto">
               <div className="p-6 space-y-4">
                 <div className="grid grid-cols-2 gap-3 p-3.5 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] text-xs">
                   <div>
                     <span className="text-[#64748B] block">Stok Lama</span>
                     <span className="font-mono font-semibold text-[#0F172A] text-sm">
-                      {formatNumber(restockPreview.oldStock)} {restockTarget.satuan}
+                      {formatNumber(restockPreview.stokLama)} {restockTarget.satuan}
                     </span>
+                    {restockPreview.isItemPakaiKemasan && restockPreview.isiPerKemasan > 1 && (
+                      <span className="text-[11px] text-[#64748B] block mt-0.5">
+                        ≈ {(restockPreview.stokLama / restockPreview.isiPerKemasan).toFixed(1)}{' '}
+                        {restockPreview.namaKemasan}
+                      </span>
+                    )}
                   </div>
                   <div>
-                    <span className="text-[#64748B] block">Modal Lama / {restockTarget.satuan}</span>
+                    <span className="text-[#64748B] block">Modal Rata-Rata Lama</span>
                     <span className="font-mono font-semibold text-[#0F172A] text-sm">
-                      {formatRupiah(restockPreview.oldCost)}
+                      {formatRupiahPrecise(restockPreview.hargaModalLama)} / {restockTarget.satuan}
                     </span>
                   </div>
                 </div>
 
-                <div>
-                  <label htmlFor="restock-qty" className="block text-sm font-medium text-[#0F172A] mb-1.5">
-                    Tambah Stok ({restockTarget.satuan})
-                  </label>
-                  <input
-                    id="restock-qty"
-                    type="number"
-                    min="0.01"
-                    step="any"
-                    required
-                    value={tambahStok}
-                    onChange={(e) => setTambahStok(e.target.value)}
-                    placeholder="Contoh: 1000"
-                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
-                  />
-                </div>
+                {/* Toggle kemasan vs eceran/curah if item has packaging enabled */}
+                {restockPreview.isItemPakaiKemasan && (
+                  <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#F4F8FB] border border-[#DCE7F0]">
+                    <div className="min-w-0">
+                      <span className="text-xs font-semibold text-[#0F172A] block">
+                        Beli dalam Kemasan ({restockPreview.namaKemasan})
+                      </span>
+                      <span className="text-[11px] text-[#64748B] block">
+                        {restockPakaiKemasan
+                          ? `1 ${restockPreview.namaKemasan} = ${formatNumber(restockPreview.isiPerKemasan)} ${restockTarget.satuan}`
+                          : `Mode eceran/curah: input langsung dalam ${restockTarget.satuan}`}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={restockPakaiKemasan}
+                      aria-label="Beli dalam kemasan"
+                      onClick={() => setRestockPakaiKemasan((prev) => !prev)}
+                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-[#00A2E8] focus:ring-offset-2 ${
+                        restockPakaiKemasan ? 'bg-[#00A2E8]' : 'bg-[#CBD5E1]'
+                      }`}
+                    >
+                      <span
+                        className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition-transform ${
+                          restockPakaiKemasan ? 'translate-x-5' : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                )}
+
+                {restockPakaiKemasan ? (
+                  <div>
+                    <label htmlFor="restock-qty-kemasan" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                      Qty Beli Kemasan ({restockPreview.namaKemasan})
+                    </label>
+                    <input
+                      id="restock-qty-kemasan"
+                      type="number"
+                      min="0.01"
+                      step="any"
+                      required
+                      value={restockQtyKemasan}
+                      onChange={(e) => setRestockQtyKemasan(e.target.value)}
+                      placeholder="Contoh: 2"
+                      className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                    />
+                    <p className="text-[11px] text-[#64748B] mt-1">
+                      Stok masuk:{' '}
+                      <span className="font-mono font-semibold text-[#0F172A]">
+                        +{formatNumber(restockPreview.totalStokMasuk)} {restockTarget.satuan}
+                      </span>{' '}
+                      ({formatNumber(restockPreview.qtyKemasan)} × {formatNumber(restockPreview.isiPerKemasan)}{' '}
+                      {restockTarget.satuan})
+                    </p>
+                  </div>
+                ) : (
+                  <div>
+                    <label htmlFor="restock-qty" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                      Tambah Stok ({restockTarget.satuan})
+                    </label>
+                    <input
+                      id="restock-qty"
+                      type="number"
+                      min="0.01"
+                      step="any"
+                      required
+                      value={restockQtyLangsung}
+                      onChange={(e) => setRestockQtyLangsung(e.target.value)}
+                      placeholder="Contoh: 1000"
+                      className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                    />
+                  </div>
+                )}
 
                 <div>
                   <label htmlFor="restock-cost" className="block text-sm font-medium text-[#0F172A] mb-1.5">
-                    Harga Beli per {restockTarget.satuan} Terbaru (Rp)
+                    Total Harga Beli Baru (Rp)
                   </label>
                   <input
                     id="restock-cost"
@@ -987,10 +1482,19 @@ export function InventoryPage({
                     min="0"
                     step="1"
                     required
-                    value={hargaBeliBaru}
-                    onChange={(e) => setHargaBeliBaru(e.target.value)}
+                    value={restockTotalHargaBeli}
+                    onChange={(e) => setRestockTotalHargaBeli(e.target.value)}
+                    placeholder="Contoh: 60000"
                     className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
                   />
+                  {restockPreview.totalStokMasuk > 0 && (
+                    <p className="text-[11px] text-[#64748B] mt-1">
+                      Harga beli batch ini:{' '}
+                      <span className="font-mono font-semibold text-[#0F172A]">
+                        {formatRupiahPrecise(restockPreview.modalMasukSatuan)} / {restockTarget.satuan}
+                      </span>
+                    </p>
+                  )}
                 </div>
 
                 <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] cursor-pointer">
@@ -1002,27 +1506,30 @@ export function InventoryPage({
                   />
                   <span className="text-xs text-[#475569] leading-relaxed">
                     Catat sebagai <span className="font-semibold text-[#0F172A]">Pengeluaran Kas Kulakan</span>{' '}
-                    ({formatRupiah(restockPreview.totalKulakan)}) dengan <code className="font-mono">cloud_id</code> &amp; <code className="font-mono">local_id</code>.
+                    ({formatRupiah(restockPreview.totalHargaBeliBaru)}) dengan <code className="font-mono">cloud_id</code> &amp; <code className="font-mono">local_id</code>.
                   </span>
                 </label>
 
-                <div className="p-3.5 rounded-xl bg-[#F4F8FB] border border-[#CBD9E6] space-y-1.5 text-sm">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[#475569] text-xs">Estimasi Stok Setelah Restock</span>
-                    <span className="font-mono tabular-nums font-bold text-[#0F172A]">
-                      {formatNumber(restockPreview.nextStock)} {restockTarget.satuan}
+                {/* Preview Stok & WAC Comparison */}
+                <div className="p-3.5 rounded-xl bg-[#E8F7FE]/70 border border-[#CBEAF9] space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#475569]">Stok Lama → Stok Baru</span>
+                    <span className="font-mono tabular-nums font-bold text-[#0F172A] text-right">
+                      {formatNumber(restockPreview.stokLama)} → {formatNumber(restockPreview.stokBaru)}{' '}
+                      {restockTarget.satuan}
                     </span>
                   </div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-[#475569] text-xs">Rata-rata Harga Modal Baru</span>
-                    <span className="font-mono tabular-nums font-bold text-[#0077AD]">
-                      {formatRupiah(restockPreview.avgCost)} / {restockTarget.satuan}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#475569]">Modal Lama → Modal Baru (WAC)</span>
+                    <span className="font-mono tabular-nums font-bold text-[#0077AD] text-right">
+                      {formatRupiahPrecise(restockPreview.hargaModalLama)} →{' '}
+                      {formatRupiahPrecise(restockPreview.wacBaru)} / {restockTarget.satuan}
                     </span>
                   </div>
                 </div>
               </div>
 
-              <div className="px-6 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5] flex items-center justify-end gap-2.5">
+              <div className="px-6 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5] flex items-center justify-end gap-2.5 shrink-0">
                 <button
                   type="button"
                   onClick={() => setRestockTarget(null)}

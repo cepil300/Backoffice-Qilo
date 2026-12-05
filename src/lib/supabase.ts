@@ -58,6 +58,8 @@ export function generateLocalId(): number {
 
 export interface Profile {
   id: string;
+  username?: string | null;
+  email?: string | null;
   nama_toko: string | null;
   nama_pemilik?: string | null;
   tagline_toko?: string | null;
@@ -136,7 +138,26 @@ export interface BahanBaku {
   stok: number;
   harga_modal_satuan: number;
   harga_beli_per_satuan?: number | null;
+  pakai_kemasan: boolean;
+  nama_kemasan: string;
+  isi_per_kemasan: number;
   updated_at: string | null;
+}
+
+export function normalizeBahanBakuFields(raw: Partial<BahanBaku>): {
+  pakai_kemasan: boolean;
+  nama_kemasan: string;
+  isi_per_kemasan: number;
+} {
+  const pakaiKemasan = Boolean(raw.pakai_kemasan ?? false);
+  const namaKemasan = (raw.nama_kemasan ?? '').trim() || 'Kemasan';
+  const isiParsed = Number(raw.isi_per_kemasan);
+  const isiPerKemasan = Number.isFinite(isiParsed) && isiParsed > 0 ? isiParsed : 1;
+  return {
+    pakai_kemasan: pakaiKemasan,
+    nama_kemasan: namaKemasan,
+    isi_per_kemasan: pakaiKemasan ? isiPerKemasan : 1,
+  };
 }
 
 export interface ResepMenu {
@@ -260,6 +281,8 @@ export interface LogStok {
   perubahan?: number | null;
   stok_sebelum?: number | null;
   stok_sesudah?: number | null;
+  qty_kemasan?: number | null;
+  isi_per_kemasan?: number | null;
   oleh?: string | null;
   waktu?: number | string | null;
   tanggal?: number | string | null;
@@ -531,6 +554,8 @@ export async function insertLogStok(params: {
   jumlahPerubahan: number;
   stokSebelum: number;
   stokSesudah: number;
+  qtyKemasan?: number | null;
+  isiPerKemasan?: number | null;
   oleh?: string;
   keterangan?: string;
   cloudId?: string;
@@ -558,6 +583,8 @@ export async function insertLogStok(params: {
       jumlah_perubahan: params.jumlahPerubahan,
       stok_sebelum: params.stokSebelum,
       stok_sesudah: params.stokSesudah,
+      qty_kemasan: params.qtyKemasan ?? null,
+      isi_per_kemasan: params.isiPerKemasan ?? null,
       oleh: params.oleh ?? 'Owner (Backoffice)',
       waktu: nowMs,
       keterangan: params.keterangan ?? 'Penyesuaian stok dari Web Backoffice',
@@ -643,6 +670,8 @@ export interface AdjustBahanStockParams {
   bahanId: string;
   delta: number;
   hargaModalBaru?: number;
+  qtyKemasan?: number | null;
+  isiPerKemasan?: number | null;
   cloudId?: string;
   keterangan?: string;
   jenisAktivitas?: string;
@@ -729,7 +758,7 @@ export async function sesuaikanStokBahan(params: AdjustBahanStockParams): Promis
       updated_at: new Date().toISOString(),
     };
     if (params.hargaModalBaru !== undefined && Number.isFinite(params.hargaModalBaru)) {
-      updatePayload.harga_modal_satuan = Math.round(params.hargaModalBaru);
+      updatePayload.harga_modal_satuan = Math.max(0, Number(params.hargaModalBaru.toFixed(2)));
     }
 
     await adaptiveMutate('update', 'bahan_baku', updatePayload, {
@@ -740,7 +769,7 @@ export async function sesuaikanStokBahan(params: AdjustBahanStockParams): Promis
       'update',
       'bahan_baku',
       {
-        harga_modal_satuan: Math.round(params.hargaModalBaru),
+        harga_modal_satuan: Math.max(0, Number(params.hargaModalBaru.toFixed(2))),
         updated_at: new Date().toISOString(),
       },
       { eq: { id: params.bahanId, user_id: params.userId } }
@@ -759,6 +788,8 @@ export async function sesuaikanStokBahan(params: AdjustBahanStockParams): Promis
       jumlahPerubahan: params.delta,
       stokSebelum: currentStock,
       stokSesudah: nextStock,
+      qtyKemasan: params.qtyKemasan ?? null,
+      isiPerKemasan: params.isiPerKemasan ?? null,
       oleh: 'Owner (Backoffice)',
       keterangan,
       cloudId,

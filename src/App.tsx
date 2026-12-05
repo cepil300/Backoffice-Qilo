@@ -14,6 +14,7 @@ import {
 import {
   adaptiveMutate,
   getErrorMessage,
+  normalizeBahanBakuFields,
   supabase,
   type AddOn,
   type BahanBaku,
@@ -96,6 +97,7 @@ function resolvePublicOnlineMenuRoute(): PublicOnlineMenuRoute | null {
 const normalizeBahanBaku = (b: BahanBaku): BahanBaku => ({
   ...b,
   harga_modal_satuan: Number(b.harga_modal_satuan ?? b.harga_beli_per_satuan ?? 0),
+  ...normalizeBahanBakuFields(b),
 });
 
 const normalizeMenuItem = (m: MenuItem, cats: Kategori[]): MenuItem => {
@@ -137,6 +139,12 @@ const normalizeResepAddOn = (r: ResepAddOn): ResepAddOn => ({
 const normalizeLogStok = (l: LogStok): LogStok => ({
   ...l,
   bahan_local_id: l.bahan_local_id ?? l.bahan_baku_local_id ?? null,
+  qty_kemasan:
+    l.qty_kemasan !== undefined && l.qty_kemasan !== null ? Number(l.qty_kemasan) : null,
+  isi_per_kemasan:
+    l.isi_per_kemasan !== undefined && l.isi_per_kemasan !== null
+      ? Number(l.isi_per_kemasan)
+      : null,
 });
 
 const normalizeWasteLog = (w: WasteLog): WasteLog => ({

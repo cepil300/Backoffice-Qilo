@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { Coffee, Eye, EyeOff, Loader2, Store, Mail, Lock, AlertCircle, CheckCircle2 } from 'lucide-react';
+import { Coffee, Eye, EyeOff, Loader2, Lock, User, AlertCircle } from 'lucide-react';
 import { getErrorMessage, supabase } from '../lib/supabase';
 import coffeeBarInterior from '../assets/images/coffee_bar_interior_1796096032911.jpg';
 
@@ -7,107 +7,157 @@ interface AuthViewProps {
   onAuthSuccess: () => void;
 }
 
+function extractEmailFromRpcResult(data: unknown): string | null {
+  if (typeof data === 'string' && data.includes('@')) {
+    return data.trim();
+  }
+  if (Array.isArray(data) && data.length > 0) {
+    return extractEmailFromRpcResult(data[0]);
+  }
+  if (data && typeof data === 'object') {
+    const obj = data as { email?: unknown };
+    if (typeof obj.email === 'string' && obj.email.includes('@')) {
+      return obj.email.trim();
+    }
+  }
+  return null;
+}
+
+function escapeIlikePattern(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+}
+
+async function resolveLoginEmail(identifier: string): Promise<string> {
+  const trimmed = identifier.trim();
+  if (trimmed.includes('@')) {
+    return trimmed;
+  }
+
+  // 1. Try optional SECURITY DEFINER RPC (works even when profiles table uses Private-Only RLS)
+  const rpcNames = ['get_email_by_username', 'resolve_email_by_username'];
+  for (const fnName of rpcNames) {
+    const { data, error } = await supabase.rpc(fnName, { p_username: trimmed });
+    if (!error) {
+      const resolved = extractEmailFromRpcResult(data);
+      if (resolved) return resolved;
+      throw new Error('Username tidak ditemukan. Periksa kembali username atau masuk dengan email.');
+    }
+    const isMissingFn =
+      error.code === 'PGRST202' ||
+      error.message?.toLowerCase().includes('could not find the function');
+    if (!isMissingFn) {
+      // Fall through to direct table query if RPC exists but failed differently
+      break;
+    }
+  }
+
+  // 2. Fallback to direct query on profiles.username -> profiles.email
+  const { data: exactRow, error: exactErr } = await supabase
+    .from('profiles')
+    .select('email')
+    .eq('username', trimmed)
+    .maybeSingle();
+
+  if (exactErr) {
+    const msg = exactErr.message?.toLowerCase() ?? '';
+    if (exactErr.code === '42501' || msg.includes('permission') || msg.includes('rls')) {
+      throw new Error(
+        'Lookup username belum diizinkan oleh kebijakan database. Silakan masuk menggunakan email akun Anda.'
+      );
+    }
+    throw exactErr;
+  }
+
+  if (exactRow?.email && typeof exactRow.email === 'string' && exactRow.email.trim()) {
+    return exactRow.email.trim();
+  }
+
+  const { data: ilikeRows, error: ilikeErr } = await supabase
+    .from('profiles')
+    .select('email')
+    .ilike('username', escapeIlikePattern(trimmed))
+    .limit(1);
+
+  if (ilikeErr) {
+    throw ilikeErr;
+  }
+
+  const matchedEmail = ilikeRows?.[0]?.email;
+  if (typeof matchedEmail === 'string' && matchedEmail.trim()) {
+    return matchedEmail.trim();
+  }
+
+  if (exactRow || (ilikeRows && ilikeRows.length > 0)) {
+    throw new Error(
+      'Username ditemukan, tetapi belum memiliki email terhubung. Silakan masuk menggunakan email.'
+    );
+  }
+
+  throw new Error(
+    'Username tidak ditemukan. Pastikan username benar atau masuk menggunakan email akun Anda.'
+  );
+}
+
 export function AuthView({ onAuthSuccess }: AuthViewProps) {
-  const [activeTab, setActiveTab] = useState<'login' | 'register'>('login');
-  const [email, setEmail] = useState('');
+  const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
-  const [namaToko, setNamaToko] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [imgFailed, setImgFailed] = useState(false);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
-    setInfoMsg(null);
 
-    const trimmedEmail = email.trim();
-    if (!trimmedEmail || !password) {
-      setErrorMsg('Mohon isi email dan kata sandi dengan lengkap.');
+    const trimmedIdentifier = identifier.trim();
+    if (!trimmedIdentifier || !password) {
+      setErrorMsg('Mohon isi username/email dan kata sandi dengan lengkap.');
       return;
-    }
-
-    if (activeTab === 'register') {
-      if (!namaToko.trim()) {
-        setErrorMsg('Mohon masukkan nama kedai atau toko Anda.');
-        return;
-      }
-      if (password.length < 6) {
-        setErrorMsg('Kata sandi minimal 6 karakter.');
-        return;
-      }
     }
 
     setLoading(true);
     try {
-      if (activeTab === 'login') {
-        const { data, error } = await supabase.auth.signInWithPassword({
-          email: trimmedEmail,
-          password,
-        });
-        if (error) throw error;
+      const loginEmail = await resolveLoginEmail(trimmedIdentifier);
 
-        if (data.user) {
-          // Ensure profile exists if user registered earlier when email confirmation was pending
-          const { data: existingProfile } = await supabase
-            .from('profiles')
-            .select('id')
-            .eq('id', data.user.id)
-            .maybeSingle();
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email: loginEmail,
+        password,
+      });
+      if (error) throw error;
 
-          if (!existingProfile) {
-            const fallbackStoreName =
-              (data.user.user_metadata?.nama_toko as string | undefined) ||
-              trimmedEmail.split('@')[0] ||
-              'Kedai Qilo';
-            await supabase.from('profiles').upsert({
-              id: data.user.id,
-              nama_toko: fallbackStoreName,
-              owner_pin: '123456',
-              updated_at: new Date().toISOString(),
-            });
-          }
-          onAuthSuccess();
-        }
-      } else {
-        const storeName = namaToko.trim();
-        const { data, error } = await supabase.auth.signUp({
-          email: trimmedEmail,
-          password,
-          options: {
-            data: {
-              nama_toko: storeName,
-            },
-          },
-        });
-        if (error) throw error;
+      if (data.user) {
+        const { data: existingProfile } = await supabase
+          .from('profiles')
+          .select('id, email')
+          .eq('id', data.user.id)
+          .maybeSingle();
 
-        if (data.user && data.session) {
-          const { error: profileError } = await supabase.from('profiles').upsert({
+        if (!existingProfile) {
+          const fallbackStoreName =
+            (data.user.user_metadata?.nama_toko as string | undefined) ||
+            loginEmail.split('@')[0] ||
+            'Kedai Qilo';
+          await supabase.from('profiles').upsert({
             id: data.user.id,
-            nama_toko: storeName,
+            email: data.user.email ?? loginEmail,
+            ...(trimmedIdentifier.includes('@') ? {} : { username: trimmedIdentifier }),
+            nama_toko: fallbackStoreName,
             owner_pin: '123456',
             updated_at: new Date().toISOString(),
           });
-          if (profileError) {
-            throw profileError;
-          }
-          onAuthSuccess();
-        } else {
-          setInfoMsg(
-            'Akun toko berhasil didaftarkan. Silakan cek kotak masuk email Anda untuk konfirmasi sebelum masuk, atau langsung login jika konfirmasi email tidak diwajibkan.'
-          );
-          setActiveTab('login');
+        } else if (!existingProfile.email && data.user.email) {
+          await supabase
+            .from('profiles')
+            .update({ email: data.user.email, updated_at: new Date().toISOString() })
+            .eq('id', data.user.id);
         }
+        onAuthSuccess();
       }
     } catch (err: unknown) {
       const msg = getErrorMessage(err, 'Terjadi kesalahan autentikasi.');
       if (msg.toLowerCase().includes('invalid login credentials')) {
-        setErrorMsg('Email atau kata sandi salah. Silakan periksa kembali.');
-      } else if (msg.toLowerCase().includes('already registered')) {
-        setErrorMsg('Email ini sudah terdaftar. Silakan masuk melalui tab Masuk.');
+        setErrorMsg('Username/email atau kata sandi salah. Silakan periksa kembali.');
       } else {
         setErrorMsg(msg);
       }
@@ -161,54 +211,11 @@ export function AuthView({ onAuthSuccess }: AuthViewProps) {
           <div className="max-w-md w-full mx-auto">
             <div className="mb-7">
               <h1 className="text-2xl font-bold text-[#0F172A] tracking-tight">
-                {activeTab === 'login' ? 'Selamat Datang Kembali' : 'Daftarkan Kedai Baru'}
+                Selamat Datang Kembali
               </h1>
               <p className="mt-1.5 text-sm text-[#475569]">
-                {activeTab === 'login'
-                  ? 'Masuk dengan akun pemilik untuk mengakses laporan dan inventori.'
-                  : 'Buat akun owner Qilo POS dan mulai kelola operasional toko.'}
+                Masuk menggunakan username atau email akun pemilik untuk mengakses laporan dan inventori.
               </p>
-            </div>
-
-            {/* Segmented Tab Switcher */}
-            <div
-              className="grid grid-cols-2 gap-1 p-1 bg-[#F4F8FB] border border-[#DCE7F0] rounded-xl mb-6"
-              role="tablist"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === 'login'}
-                onClick={() => {
-                  setActiveTab('login');
-                  setErrorMsg(null);
-                  setInfoMsg(null);
-                }}
-                className={`py-2.5 px-3 text-sm font-semibold rounded-lg transition-all whitespace-nowrap ${
-                  activeTab === 'login'
-                    ? 'bg-white text-[#0077AD] shadow-xs border border-[#DCE7F0]'
-                    : 'text-[#475569] hover:text-[#0F172A]'
-                }`}
-              >
-                Masuk (Login)
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === 'register'}
-                onClick={() => {
-                  setActiveTab('register');
-                  setErrorMsg(null);
-                  setInfoMsg(null);
-                }}
-                className={`py-2.5 px-3 text-sm font-semibold rounded-lg transition-all whitespace-nowrap ${
-                  activeTab === 'register'
-                    ? 'bg-white text-[#0077AD] shadow-xs border border-[#DCE7F0]'
-                    : 'text-[#475569] hover:text-[#0F172A]'
-                }`}
-              >
-                Daftar Toko Baru
-              </button>
             </div>
 
             {errorMsg && (
@@ -218,47 +225,20 @@ export function AuthView({ onAuthSuccess }: AuthViewProps) {
               </div>
             )}
 
-            {infoMsg && (
-              <div className="mb-5 flex items-start gap-2.5 p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-sm">
-                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
-                <span>{infoMsg}</span>
-              </div>
-            )}
-
             <form onSubmit={handleSubmit} className="space-y-4">
-              {activeTab === 'register' && (
-                <div>
-                  <label htmlFor="nama_toko" className="block text-sm font-medium text-[#0F172A] mb-1.5">
-                    Nama Toko / Kedai
-                  </label>
-                  <div className="relative">
-                    <Store className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      id="nama_toko"
-                      type="text"
-                      value={namaToko}
-                      onChange={(e) => setNamaToko(e.target.value)}
-                      placeholder="Contoh: Kopi Senja Roastery"
-                      required={activeTab === 'register'}
-                      className="w-full pl-10 pr-4 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8] focus:ring-2 focus:ring-[#00A2E8]/20 transition-all"
-                    />
-                  </div>
-                </div>
-              )}
-
               <div>
-                <label htmlFor="email" className="block text-sm font-medium text-[#0F172A] mb-1.5">
-                  Email Akun
+                <label htmlFor="login-identifier" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                  Username atau Email
                 </label>
                 <div className="relative">
-                  <Mail className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <User className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
-                    id="email"
-                    type="email"
-                    autoComplete="email"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="owner@kedaianda.com"
+                    id="login-identifier"
+                    type="text"
+                    autoComplete="username"
+                    value={identifier}
+                    onChange={(e) => setIdentifier(e.target.value)}
+                    placeholder="Contoh: owner_kedai atau owner@kedaianda.com"
                     required
                     className="w-full pl-10 pr-4 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8] focus:ring-2 focus:ring-[#00A2E8]/20 transition-all"
                   />
@@ -274,10 +254,10 @@ export function AuthView({ onAuthSuccess }: AuthViewProps) {
                   <input
                     id="password"
                     type={showPassword ? 'text' : 'password'}
-                    autoComplete={activeTab === 'login' ? 'current-password' : 'new-password'}
+                    autoComplete="current-password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder={activeTab === 'register' ? 'Minimal 6 karakter' : 'Masukkan kata sandi'}
+                    placeholder="Masukkan kata sandi"
                     required
                     className="w-full pl-10 pr-11 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8] focus:ring-2 focus:ring-[#00A2E8]/20 transition-all"
                   />
@@ -298,7 +278,7 @@ export function AuthView({ onAuthSuccess }: AuthViewProps) {
                 className="w-full mt-2 inline-flex items-center justify-center gap-2 px-5 py-3 bg-[#00A2E8] hover:bg-[#008AC7] text-white text-sm font-semibold rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00A2E8] focus-visible:ring-offset-2 disabled:opacity-60"
               >
                 {loading && <Loader2 className="w-4 h-4 animate-spin" />}
-                {activeTab === 'login' ? 'Masuk ke Backoffice' : 'Buat Akun & Masuk'}
+                Masuk ke Backoffice
               </button>
             </form>
           </div>
