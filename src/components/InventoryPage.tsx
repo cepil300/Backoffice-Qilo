@@ -17,6 +17,7 @@ import {
 import {
   adaptiveMutate,
   catatPengeluaranKas,
+  catatWasteLog,
   deleteByForeignKeys,
   deleteRecord,
   generateCloudId,
@@ -24,6 +25,7 @@ import {
   getErrorMessage,
   normalizeBahanBakuFields,
   sesuaikanStokBahan,
+  sesuaikanStokMenu,
   updateRecordExact,
   type BahanBaku,
   type LogStok,
@@ -175,6 +177,18 @@ export function InventoryPage({
   // Delete confirmation
   const [deleteTarget, setDeleteTarget] = useState<BahanBaku | null>(null);
   const [deleting, setDeleting] = useState(false);
+
+  // Waste Log modal
+  const [wasteOpen, setWasteOpen] = useState(false);
+  const [wasteSourceType, setWasteSourceType] = useState<'manual' | 'bahan' | 'menu'>('bahan');
+  const [wasteSourceId, setWasteSourceId] = useState('');
+  const [wasteNamaItem, setWasteNamaItem] = useState('');
+  const [wasteJumlah, setWasteJumlah] = useState('1');
+  const [wasteSatuan, setWasteSatuan] = useState('gram');
+  const [wasteKerugian, setWasteKerugian] = useState('');
+  const [wasteKeterangan, setWasteKeterangan] = useState('');
+  const [wasteDeductStock, setWasteDeductStock] = useState(true);
+  const [savingWaste, setSavingWaste] = useState(false);
 
   const summary = useMemo(() => {
     let totalAsset = 0;
@@ -716,6 +730,97 @@ export function InventoryPage({
     }
   };
 
+  const openWasteModal = (targetBahan?: BahanBaku) => {
+    const bahanItem = targetBahan ?? bahanBaku[0];
+    if (bahanItem) {
+      setWasteSourceType('bahan');
+      setWasteSourceId(bahanItem.id);
+      setWasteNamaItem(bahanItem.nama);
+      setWasteSatuan(bahanItem.satuan || 'gram');
+      setWasteJumlah('1');
+      setWasteKerugian(String(Math.round(Number(bahanItem.harga_modal_satuan ?? 0))));
+    } else {
+      setWasteSourceType('manual');
+      setWasteSourceId('');
+      setWasteNamaItem('');
+      setWasteSatuan('pcs');
+      setWasteJumlah('1');
+      setWasteKerugian('');
+    }
+    setWasteKeterangan('');
+    setWasteDeductStock(true);
+    setWasteOpen(true);
+  };
+
+  const handleSaveWaste = async (e: FormEvent) => {
+    e.preventDefault();
+    const namaItem = wasteNamaItem.trim();
+    const qty = Number(wasteJumlah) || 0;
+    const kerugian = Math.max(0, Math.round(Number(wasteKerugian) || 0));
+
+    if (!namaItem) {
+      onNotify('error', 'Nama item waste tidak boleh kosong.');
+      return;
+    }
+    if (qty <= 0) {
+      onNotify('error', 'Jumlah item waste harus lebih dari 0.');
+      return;
+    }
+
+    setSavingWaste(true);
+    try {
+      const selectedBahan =
+        wasteSourceType === 'bahan' ? bahanBaku.find((b) => b.id === wasteSourceId) : undefined;
+      const selectedMenu =
+        wasteSourceType === 'menu' ? menus.find((m) => m.id === wasteSourceId) : undefined;
+
+      const wasteCloudId = generateCloudId();
+      await catatWasteLog({
+        userId,
+        bahanId: selectedBahan?.id ?? null,
+        bahanLocalId: selectedBahan?.local_id ?? null,
+        menuId: selectedMenu?.id ?? null,
+        menuLocalId: selectedMenu?.local_id ?? null,
+        namaItem,
+        satuan: wasteSatuan.trim() || 'pcs',
+        jumlah: qty,
+        totalKerugian: kerugian,
+        keterangan: wasteKeterangan.trim() || 'Waste / barang rusak dari Web Backoffice',
+        oleh: 'Owner (Backoffice)',
+        waktu: Date.now(),
+        cloudId: wasteCloudId,
+      });
+
+      if (wasteDeductStock && selectedBahan) {
+        await sesuaikanStokBahan({
+          userId,
+          bahanId: selectedBahan.id,
+          delta: -qty,
+          cloudId: generateCloudId(),
+          jenisAktivitas: 'WASTE',
+          keterangan: `Waste ${namaItem}: ${wasteKeterangan.trim() || 'Barang rusak/terbuang'}`,
+        });
+      } else if (wasteDeductStock && selectedMenu && selectedMenu.is_produk_jadi) {
+        await sesuaikanStokMenu({
+          userId,
+          menuId: selectedMenu.id,
+          delta: -qty,
+          cloudId: generateCloudId(),
+          jenisAktivitas: 'WASTE',
+          keterangan: `Waste ${namaItem}: ${wasteKeterangan.trim() || 'Barang rusak/terbuang'}`,
+        });
+      }
+
+      await onRefresh();
+      onNotify('success', `Waste "${namaItem}" (${formatRupiah(kerugian)}) berhasil dicatat.`);
+      setWasteOpen(false);
+    } catch (err: unknown) {
+      onNotify('error', getErrorMessage(err, 'Gagal mencatat waste log.'));
+    } finally {
+      setSavingWaste(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -747,6 +852,15 @@ export function InventoryPage({
           >
             <Download className="w-4 h-4 text-[#00A2E8]" />
             Ekspor Stok CSV
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openWasteModal()}
+            className="inline-flex items-center gap-2 px-3.5 py-2.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-xs sm:text-sm font-semibold rounded-xl transition-colors whitespace-nowrap"
+          >
+            <AlertTriangle className="w-4 h-4 text-amber-600" />
+            Catat Waste
           </button>
 
           <button
@@ -951,6 +1065,15 @@ export function InventoryPage({
                           >
                             <ArrowUpCircle className="w-3.5 h-3.5" />
                             Restock Cepat
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openWasteModal(item)}
+                            title={`Catat waste ${item.nama}`}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg transition-colors whitespace-nowrap"
+                          >
+                            <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                            Waste
                           </button>
                           <button
                             type="button"
@@ -1545,6 +1668,275 @@ export function InventoryPage({
                 >
                   {savingRestock && <Loader2 className="w-4 h-4 animate-spin" />}
                   Simpan Restock
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Waste Log Modal */}
+      {wasteOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="inv-waste-modal-title"
+        >
+          <div className="w-full max-w-md bg-white border border-[#DCE7F0] rounded-2xl shadow-xl overflow-hidden max-h-[92vh] flex flex-col">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-[#E6EEF5] shrink-0">
+              <div>
+                <h2 id="inv-waste-modal-title" className="text-lg font-bold text-[#0F172A]">
+                  Catat Waste / Barang Rusak
+                </h2>
+                <p className="text-xs text-[#64748B] mt-0.5">
+                  Tersinkron ke <code className="font-mono">waste_log</code> &amp;{' '}
+                  <code className="font-mono">log_stok</code>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWasteOpen(false)}
+                disabled={savingWaste}
+                aria-label="Tutup form waste"
+                className="p-1.5 rounded-lg text-[#64748B] hover:text-[#0F172A] hover:bg-[#F4F8FB] transition-colors"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveWaste} className="flex-1 overflow-y-auto">
+              <div className="p-6 space-y-4">
+                <div>
+                  <label htmlFor="inv-waste-source-type" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                    Sumber Item
+                  </label>
+                  <select
+                    id="inv-waste-source-type"
+                    value={wasteSourceType}
+                    onChange={(e) => {
+                      const nextType = e.target.value as 'manual' | 'bahan' | 'menu';
+                      setWasteSourceType(nextType);
+                      const qtyNum = Number(wasteJumlah) || 1;
+                      if (nextType === 'bahan' && bahanBaku.length > 0) {
+                        const first = bahanBaku[0];
+                        setWasteSourceId(first.id);
+                        setWasteNamaItem(first.nama);
+                        setWasteSatuan(first.satuan || 'gram');
+                        setWasteKerugian(
+                          String(Math.round(qtyNum * Number(first.harga_modal_satuan ?? 0)))
+                        );
+                      } else if (nextType === 'menu') {
+                        const produkJadi = menus.filter((m) => m.is_produk_jadi);
+                        if (produkJadi.length > 0) {
+                          const first = produkJadi[0];
+                          setWasteSourceId(first.id);
+                          setWasteNamaItem(first.nama);
+                          setWasteSatuan('pcs');
+                          setWasteKerugian(String(Math.round(qtyNum * Number(first.hpp ?? 0))));
+                        } else {
+                          setWasteSourceId('');
+                        }
+                      } else {
+                        setWasteSourceId('');
+                      }
+                    }}
+                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                  >
+                    <option value="bahan">Bahan Baku ({bahanBaku.length})</option>
+                    <option value="menu">Menu Produk Jadi ({menus.filter((m) => m.is_produk_jadi).length})</option>
+                    <option value="manual">Input Manual</option>
+                  </select>
+                </div>
+
+                {wasteSourceType === 'bahan' && bahanBaku.length > 0 && (
+                  <div>
+                    <label htmlFor="inv-waste-bahan-select" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                      Pilih Bahan Baku
+                    </label>
+                    <select
+                      id="inv-waste-bahan-select"
+                      value={wasteSourceId}
+                      onChange={(e) => {
+                        const b = bahanBaku.find((item) => item.id === e.target.value);
+                        setWasteSourceId(e.target.value);
+                        if (b) {
+                          const qtyNum = Number(wasteJumlah) || 1;
+                          setWasteNamaItem(b.nama);
+                          setWasteSatuan(b.satuan || 'gram');
+                          setWasteKerugian(
+                            String(Math.round(qtyNum * Number(b.harga_modal_satuan ?? 0)))
+                          );
+                        }
+                      }}
+                      className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A]"
+                    >
+                      {bahanBaku.map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.nama} (Stok: {formatNumber(b.stok)} {b.satuan})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {wasteSourceType === 'menu' && (
+                  <div>
+                    <label htmlFor="inv-waste-menu-select" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                      Pilih Produk Jadi
+                    </label>
+                    <select
+                      id="inv-waste-menu-select"
+                      value={wasteSourceId}
+                      onChange={(e) => {
+                        const m = menus.find((item) => item.id === e.target.value);
+                        setWasteSourceId(e.target.value);
+                        if (m) {
+                          const qtyNum = Number(wasteJumlah) || 1;
+                          setWasteNamaItem(m.nama);
+                          setWasteSatuan('pcs');
+                          setWasteKerugian(String(Math.round(qtyNum * Number(m.hpp ?? 0))));
+                        }
+                      }}
+                      className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A]"
+                    >
+                      {menus
+                        .filter((m) => m.is_produk_jadi)
+                        .map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.nama} (Stok: {formatNumber(m.stok_langsung)} pcs)
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                )}
+
+                <div>
+                  <label htmlFor="inv-waste-nama" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                    Nama Item
+                  </label>
+                  <input
+                    id="inv-waste-nama"
+                    type="text"
+                    required
+                    value={wasteNamaItem}
+                    onChange={(e) => setWasteNamaItem(e.target.value)}
+                    placeholder="Contoh: Susu Segar Basi / Biji Kopi Tumpah"
+                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A]"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="inv-waste-qty" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                      Jumlah
+                    </label>
+                    <input
+                      id="inv-waste-qty"
+                      type="number"
+                      min="0.01"
+                      step="any"
+                      required
+                      value={wasteJumlah}
+                      onChange={(e) => {
+                        const nextQty = e.target.value;
+                        setWasteJumlah(nextQty);
+                        const qtyNum = Number(nextQty) || 0;
+                        if (wasteSourceType === 'bahan') {
+                          const b = bahanBaku.find((item) => item.id === wasteSourceId);
+                          if (b) {
+                            setWasteKerugian(
+                              String(Math.round(qtyNum * Number(b.harga_modal_satuan ?? 0)))
+                            );
+                          }
+                        } else if (wasteSourceType === 'menu') {
+                          const m = menus.find((item) => item.id === wasteSourceId);
+                          if (m) {
+                            setWasteKerugian(String(Math.round(qtyNum * Number(m.hpp ?? 0))));
+                          }
+                        }
+                      }}
+                      className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A]"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="inv-waste-satuan" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                      Satuan
+                    </label>
+                    <input
+                      id="inv-waste-satuan"
+                      type="text"
+                      required
+                      value={wasteSatuan}
+                      onChange={(e) => setWasteSatuan(e.target.value)}
+                      className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A]"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="inv-waste-kerugian" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                    Estimasi Kerugian (Rp)
+                  </label>
+                  <input
+                    id="inv-waste-kerugian"
+                    type="number"
+                    min="0"
+                    step="1"
+                    required
+                    value={wasteKerugian}
+                    onChange={(e) => setWasteKerugian(e.target.value)}
+                    placeholder="25000"
+                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm font-mono tabular-nums text-[#0F172A]"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="inv-waste-keterangan" className="block text-sm font-medium text-[#0F172A] mb-1.5">
+                    Keterangan / Penyebab
+                  </label>
+                  <input
+                    id="inv-waste-keterangan"
+                    type="text"
+                    value={wasteKeterangan}
+                    onChange={(e) => setWasteKeterangan(e.target.value)}
+                    placeholder="Contoh: Tumpah saat persiapan / kedaluwarsa"
+                    className="w-full px-3.5 py-2.5 bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-sm text-[#0F172A]"
+                  />
+                </div>
+
+                {(wasteSourceType === 'bahan' || wasteSourceType === 'menu') && wasteSourceId && (
+                  <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={wasteDeductStock}
+                      onChange={(e) => setWasteDeductStock(e.target.checked)}
+                      className="mt-0.5 rounded border-[#CBD9E6] text-[#00A2E8] focus:ring-[#00A2E8]"
+                    />
+                    <span className="text-xs text-[#475569] leading-relaxed">
+                      Kurangi stok item ini secara otomatis dan catat di{' '}
+                      <code className="font-mono">log_stok</code>.
+                    </span>
+                  </label>
+                )}
+              </div>
+
+              <div className="px-6 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5] flex items-center justify-end gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setWasteOpen(false)}
+                  disabled={savingWaste}
+                  className="px-4 py-2 text-sm font-medium text-[#0F172A] bg-white border border-[#CBD9E6] rounded-xl hover:bg-[#F4F8FB] transition-colors"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingWaste}
+                  className="inline-flex items-center gap-2 px-5 py-2 text-sm font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-xl transition-colors disabled:opacity-60"
+                >
+                  {savingWaste && <Loader2 className="w-4 h-4 animate-spin" />}
+                  Simpan Waste Log
                 </button>
               </div>
             </form>
