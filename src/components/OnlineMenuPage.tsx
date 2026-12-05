@@ -33,6 +33,8 @@ import {
   computeMenuAvailability,
   encodeCatalogSnapshot,
   normalizeWhatsappPhone,
+  resolveHoldOrderCode,
+  stripOrderCodeFromNote,
 } from '../utils/menuAvailability';
 import { ConfirmModal } from './ConfirmModal';
 
@@ -455,6 +457,8 @@ export function OnlineMenuPage({
               const { items } = parseTransaksiItems(order.items_json);
               const tableLabel = order.nomor_meja ?? order.meja ?? '-';
               const total = Number(order.total_estimasi ?? order.total ?? 0);
+              const orderCode = resolveHoldOrderCode(order);
+              const cleanedNote = stripOrderCodeFromNote(order.catatan ?? order.keterangan);
 
               return (
                 <div
@@ -463,6 +467,9 @@ export function OnlineMenuPage({
                 >
                   <div className="space-y-1.5 min-w-0">
                     <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="px-2 py-0.5 rounded-md bg-[#E8F7FE] border border-[#CBEAF9] text-[#0077AD] font-mono font-bold text-[11px]">
+                        {orderCode}
+                      </span>
                       <span className="text-sm font-bold text-[#0F172A]">
                         {order.nama_pelanggan || 'Pelanggan'}
                       </span>
@@ -492,6 +499,11 @@ export function OnlineMenuPage({
                             .join(' · ')
                         : 'Detail item tidak tersedia'}
                     </p>
+                    {cleanedNote && cleanedNote !== 'Pesanan Online Customer' && (
+                      <p className="text-[11px] text-[#64748B]">
+                        Catatan: {cleanedNote}
+                      </p>
+                    )}
                   </div>
 
                   <div className="flex items-center justify-between md:justify-end gap-4 shrink-0">
@@ -517,7 +529,7 @@ export function OnlineMenuPage({
       <ConfirmModal
         open={Boolean(deleteHoldTarget)}
         title="Hapus Pesanan dari Antrean?"
-        description={`Pesanan atas nama "${deleteHoldTarget?.nama_pelanggan ?? 'Pelanggan'}" akan dihapus dari daftar antrean.`}
+        description={`Pesanan ${deleteHoldTarget ? `${resolveHoldOrderCode(deleteHoldTarget)} ` : ''}atas nama "${deleteHoldTarget?.nama_pelanggan ?? 'Pelanggan'}" akan dihapus dari daftar antrean.`}
         confirmLabel="Ya, Hapus"
         loading={deletingHold}
         onConfirm={handleConfirmDeleteHold}

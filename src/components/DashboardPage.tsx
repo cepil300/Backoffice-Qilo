@@ -51,6 +51,7 @@ import {
   normalizeTimestamp,
   parseTransaksiItems,
 } from '../utils/format';
+import { resolveHoldOrderCode } from '../utils/menuAvailability';
 import { ConfirmModal } from './ConfirmModal';
 import { SalesChart, type DailySalesPoint } from './SalesChart';
 
@@ -1158,7 +1159,10 @@ export function DashboardPage({
                           {meja ? ` · Meja ${meja}` : ''}
                         </span>
                         <span className="text-[11px] text-amber-700 font-medium">
-                          Menunggu {duration}
+                          <span className="font-mono font-semibold text-[#0077AD]">
+                            {resolveHoldOrderCode(hold)}
+                          </span>{' '}
+                          · Menunggu {duration}
                         </span>
                       </div>
                       <button

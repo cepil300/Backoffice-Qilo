@@ -20,6 +20,7 @@ import {
   adaptiveMutate,
   generateCloudId,
   generateLocalId,
+  generateQueueCode,
   getErrorMessage,
   supabase,
   type AddOn,
@@ -34,6 +35,7 @@ import { formatNumber, formatRupiah } from '../utils/format';
 import {
   computeMenuAvailability,
   decodeCatalogSnapshot,
+  formatNoteWithOrderCode,
   getAddOnsForMenu,
   getRemainingOnlineQuotaForMenu,
   normalizeWhatsappPhone,
@@ -69,7 +71,7 @@ interface CartItem {
 }
 
 interface ConfirmedOrderSummary {
-  orderCode: string;
+  queueCode: string;
   customerName: string;
   orderType: 'DINE_IN' | 'TAKE_AWAY';
   tableNumber: string;
@@ -790,35 +792,93 @@ export function OnlineMenuView({
           ? `Meja ${tableNumber.trim()}`
           : 'Dine In'
         : 'Take Away';
-    const orderCode = `WEB-${String(Date.now()).slice(-5)}`;
+    const orderTimestamp = generateLocalId();
+    const queueCode = generateQueueCode();
     const noteText = orderNote.trim() || 'Pesanan Online Customer';
+    const noteWithCode = formatNoteWithOrderCode(noteText, queueCode);
 
     try {
-      const { error: rpcErr } = await supabase.rpc('submit_online_order', {
+      const { error: rpcV2Err } = await supabase.rpc('submit_online_order', {
         p_user_id: storeId,
         p_nama_pelanggan: cleanName,
         p_nomor_meja: mejaLabel,
-        p_catatan: noteText,
+        p_catatan: noteWithCode,
         p_items_json: itemsJson,
         p_total_estimasi: cartSummary.grandTotal,
+        p_waktu_simpan: orderTimestamp,
+        p_kode_antrean: queueCode,
       });
 
-      if (rpcErr) {
-        const cloudId = generateCloudId();
-        const localId = generateLocalId();
-        await adaptiveMutate('insert', 'hold_orders', {
-          id: cloudId,
-          cloud_id: cloudId,
-          local_id: localId,
-          user_id: storeId,
-          nama_pelanggan: cleanName,
-          nomor_meja: mejaLabel,
-          catatan: noteText,
-          items_json: itemsJson,
-          total_estimasi: cartSummary.grandTotal,
-          waktu_simpan: Date.now(),
-          updated_at: new Date().toISOString(),
-        });
+      if (rpcV2Err) {
+        const isSignatureMismatch =
+          rpcV2Err.code === 'PGRST202' ||
+          rpcV2Err.message?.toLowerCase().includes('could not find the function');
+        let fallbackToDirectInsert = true;
+
+        if (isSignatureMismatch) {
+          const { data: rpcV1Data, error: rpcV1Err } = await supabase.rpc('submit_online_order', {
+            p_user_id: storeId,
+            p_nama_pelanggan: cleanName,
+            p_nomor_meja: mejaLabel,
+            p_catatan: noteWithCode,
+            p_items_json: itemsJson,
+            p_total_estimasi: cartSummary.grandTotal,
+          });
+
+          if (!rpcV1Err) {
+            fallbackToDirectInsert = false;
+            const rpcPayload =
+              rpcV1Data && typeof rpcV1Data === 'object'
+                ? (rpcV1Data as Record<string, unknown>)
+                : null;
+            const insertedId =
+              typeof rpcPayload?.id === 'string' && rpcPayload.id ? rpcPayload.id : null;
+            if (insertedId) {
+              try {
+                await adaptiveMutate(
+                  'update',
+                  'hold_orders',
+                  {
+                    kode_antrean: queueCode,
+                    no_order: queueCode,
+                    catatan: noteWithCode,
+                  },
+                  {
+                    eq: { id: insertedId, user_id: storeId },
+                    aliasOverrides: { catatan: 'keterangan' },
+                  }
+                );
+              } catch {
+                // Abaikan jika RLS Private-Only menolak update anonim;
+                // kode QL-XXXX sudah tersimpan eksplisit di kolom catatan via p_catatan.
+              }
+            }
+          }
+        }
+
+        if (fallbackToDirectInsert) {
+          const cloudId = generateCloudId();
+          await adaptiveMutate(
+            'insert',
+            'hold_orders',
+            {
+              id: cloudId,
+              cloud_id: cloudId,
+              local_id: orderTimestamp,
+              user_id: storeId,
+              kode_antrean: queueCode,
+              no_order: queueCode,
+              nama_pelanggan: cleanName,
+              nomor_meja: mejaLabel,
+              catatan: noteWithCode,
+              items_json: itemsJson,
+              total_estimasi: cartSummary.grandTotal,
+              waktu_simpan: orderTimestamp,
+              updated_at: new Date(orderTimestamp).toISOString(),
+            },
+            { aliasOverrides: { catatan: 'keterangan' } }
+          );
+        }
       }
 
       if (onOrderCreated) {
@@ -826,7 +886,7 @@ export function OnlineMenuView({
       }
 
       setConfirmedOrder({
-        orderCode,
+        queueCode,
         customerName: cleanName,
         orderType,
         tableNumber: mejaLabel,
@@ -1407,7 +1467,7 @@ export function OnlineMenuView({
                 </h2>
                 <p className="text-xs text-[#64748B]">
                   {confirmedOrder
-                    ? `Kode Antrean: ${confirmedOrder.orderCode}`
+                    ? `Kode Antrean: ${confirmedOrder.queueCode}`
                     : `${formatNumber(cartSummary.totalQty)} item dipilih`}
                 </p>
               </div>
@@ -1442,7 +1502,7 @@ export function OnlineMenuView({
                   <div className="flex items-center justify-between text-xs text-[#64748B]">
                     <span>Nomor Antrean</span>
                     <span className="font-mono font-bold text-[#0F172A]">
-                      {confirmedOrder.orderCode}
+                      {confirmedOrder.queueCode}
                     </span>
                   </div>
                   <div className="flex items-center justify-between text-xs text-[#64748B]">

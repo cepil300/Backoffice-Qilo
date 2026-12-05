@@ -7,8 +7,87 @@ import type {
   Profile,
   ResepMenu,
 } from '../lib/supabase';
+import { getSortableTimeMs } from './format';
 
 export const ONLINE_BUFFER_STOCK = 5;
+
+const QUEUE_CODE_REGEX = /\b(QL-[A-Z0-9]{4}|WEB-\d{5})\b/i;
+
+export function generateDeterministicWebOrderCode(
+  timestampOrSeed: number | string | null | undefined
+): string {
+  const ms = getSortableTimeMs(timestampOrSeed);
+  if (ms > 0) {
+    const suffix = String(Math.abs(Math.trunc(ms)) % 100000).padStart(5, '0');
+    return `WEB-${suffix}`;
+  }
+  const raw = String(timestampOrSeed ?? '').trim();
+  if (raw) {
+    let hash = 0;
+    for (let i = 0; i < raw.length; i += 1) {
+      hash = (hash * 31 + raw.charCodeAt(i)) % 100000;
+    }
+    return `WEB-${String(Math.abs(hash)).padStart(5, '0')}`;
+  }
+  return 'WEB-00000';
+}
+
+export function extractWebOrderCodeFromText(text: string | null | undefined): string | null {
+  if (!text) return null;
+  const match = text.match(QUEUE_CODE_REGEX);
+  return match ? match[1].toUpperCase() : null;
+}
+
+export function stripOrderCodeFromNote(note: string | null | undefined): string {
+  if (!note) return '';
+  return note
+    .replace(/^\s*\[?(?:QL-[A-Z0-9]{4}|WEB-\d{5})\]?\s*[-:·|]?\s*/i, '')
+    .trim();
+}
+
+export function formatNoteWithOrderCode(
+  note: string | null | undefined,
+  orderCode: string
+): string {
+  const cleanNote = (note ?? '').trim();
+  const normalizedCode = orderCode.trim().toUpperCase();
+  const existingCode = extractWebOrderCodeFromText(cleanNote);
+  if (existingCode === normalizedCode) {
+    return cleanNote;
+  }
+  const stripped = stripOrderCodeFromNote(cleanNote);
+  return stripped
+    ? `[${normalizedCode}] ${stripped}`
+    : `[${normalizedCode}] Pesanan Online Customer`;
+}
+
+export function resolveHoldOrderCode(order: {
+  kode_antrean?: string | null;
+  no_order?: string | null;
+  catatan?: string | null;
+  keterangan?: string | null;
+  waktu_simpan?: number | string | null;
+  local_id?: number | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  id?: string | null;
+}): string {
+  const explicit =
+    extractWebOrderCodeFromText(order.kode_antrean) ??
+    extractWebOrderCodeFromText(order.no_order) ??
+    (order.kode_antrean?.trim() ? order.kode_antrean.trim() : null) ??
+    (order.no_order?.trim() ? order.no_order.trim() : null);
+  if (explicit) return explicit;
+
+  const fromNote =
+    extractWebOrderCodeFromText(order.catatan) ??
+    extractWebOrderCodeFromText(order.keterangan);
+  if (fromNote) return fromNote;
+
+  const timestampSource =
+    order.waktu_simpan ?? order.local_id ?? order.created_at ?? order.updated_at ?? order.id;
+  return generateDeterministicWebOrderCode(timestampSource);
+}
 
 export interface MenuAvailabilityInfo {
   isRacikan: boolean;
@@ -706,6 +785,8 @@ $$;
 GRANT EXECUTE ON FUNCTION public.get_public_online_menu(uuid) TO anon, authenticated;
 
 DROP FUNCTION IF EXISTS public.submit_online_order(uuid, text, text, text, bigint);
+DROP FUNCTION IF EXISTS public.submit_online_order(uuid, text, text, text, text, double precision);
+DROP FUNCTION IF EXISTS public.submit_online_order(uuid, text, text, text, text, double precision, bigint, text);
 
 CREATE OR REPLACE FUNCTION public.submit_online_order(
   p_user_id uuid,
@@ -713,7 +794,9 @@ CREATE OR REPLACE FUNCTION public.submit_online_order(
   p_nomor_meja text,
   p_catatan text,
   p_items_json text,
-  p_total_estimasi double precision
+  p_total_estimasi double precision,
+  p_waktu_simpan bigint DEFAULT NULL,
+  p_kode_antrean text DEFAULT NULL
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -722,10 +805,27 @@ SET search_path = public
 AS $$
 DECLARE
   v_id uuid := gen_random_uuid();
-  v_local_id bigint := floor(extract(epoch from clock_timestamp()) * 1000)::bigint;
+  v_local_id bigint := COALESCE(
+    NULLIF(p_waktu_simpan, 0),
+    floor(extract(epoch from clock_timestamp()) * 1000)::bigint
+  );
+  v_order_code text := COALESCE(
+    NULLIF(trim(p_kode_antrean), ''),
+    'WEB-' || lpad((abs(v_local_id) % 100000)::text, 5, '0')
+  );
+  v_raw_note text := NULLIF(trim(p_catatan), '');
+  v_catatan text;
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM public.profiles WHERE id = p_user_id) THEN
     RAISE EXCEPTION 'Toko tidak ditemukan';
+  END IF;
+
+  IF v_raw_note IS NULL THEN
+    v_catatan := '[' || v_order_code || '] Pesanan Online Customer';
+  ELSIF position(v_order_code in upper(v_raw_note)) > 0 THEN
+    v_catatan := v_raw_note;
+  ELSE
+    v_catatan := '[' || v_order_code || '] ' || v_raw_note;
   END IF;
 
   INSERT INTO public.hold_orders (
@@ -736,16 +836,36 @@ BEGIN
     v_id, v_id, v_local_id, p_user_id,
     COALESCE(NULLIF(trim(p_nama_pelanggan), ''), 'Pelanggan Online'),
     COALESCE(NULLIF(trim(p_nomor_meja), ''), 'Online'),
-    NULLIF(trim(p_catatan), ''),
+    v_catatan,
     p_items_json,
     GREATEST(0, COALESCE(p_total_estimasi, 0)),
     v_local_id,
     now()
   );
 
-  RETURN jsonb_build_object('id', v_id, 'local_id', v_local_id);
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'hold_orders' AND column_name = 'kode_antrean'
+  ) THEN
+    EXECUTE 'UPDATE public.hold_orders SET kode_antrean = $1 WHERE id = $2' USING v_order_code, v_id;
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'hold_orders' AND column_name = 'no_order'
+  ) THEN
+    EXECUTE 'UPDATE public.hold_orders SET no_order = $1 WHERE id = $2' USING v_order_code, v_id;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'id', v_id,
+    'local_id', v_local_id,
+    'waktu_simpan', v_local_id,
+    'kode_antrean', v_order_code,
+    'no_order', v_order_code
+  );
 END;
 $$;
 
-GRANT EXECUTE ON FUNCTION public.submit_online_order(uuid, text, text, text, text, double precision) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.submit_online_order(uuid, text, text, text, text, double precision, bigint, text) TO anon, authenticated;
 `;

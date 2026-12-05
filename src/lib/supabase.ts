@@ -56,6 +56,24 @@ export function generateLocalId(): number {
   return lastGeneratedLocalId;
 }
 
+const QUEUE_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+
+export function generateQueueCode(): string {
+  let suffix = '';
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(4);
+    crypto.getRandomValues(bytes);
+    for (let i = 0; i < 4; i += 1) {
+      suffix += QUEUE_CODE_ALPHABET[bytes[i] % QUEUE_CODE_ALPHABET.length];
+    }
+  } else {
+    for (let i = 0; i < 4; i += 1) {
+      suffix += QUEUE_CODE_ALPHABET[Math.floor(Math.random() * QUEUE_CODE_ALPHABET.length)];
+    }
+  }
+  return `QL-${suffix}`;
+}
+
 export interface Profile {
   id: string;
   username?: string | null;
@@ -297,9 +315,13 @@ export interface HoldOrder {
   cloud_id?: string | null;
   local_id?: number | null;
   user_id: string;
+  kode_antrean?: string | null;
+  no_order?: string | null;
   nama_pelanggan?: string | null;
   nomor_meja?: string | null;
   meja?: string | null;
+  catatan?: string | null;
+  keterangan?: string | null;
   items_json?: string | null;
   total_estimasi?: number | null;
   total?: number | null;
