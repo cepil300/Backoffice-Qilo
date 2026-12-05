@@ -1498,6 +1498,10 @@ export function OnlineMenuView({
                   </p>
                 </div>
 
+                <h3 className="text-2xl sm:text-3xl font-bold tracking-tight text-[#008AC7] text-center break-words">
+                  {confirmedOrder.customerName}
+                </h3>
+
                 <div className="border border-[#E6EEF5] rounded-2xl p-4 space-y-3 text-sm">
                   <div className="flex items-center justify-between text-xs text-[#64748B]">
                     <span>Nomor Antrean</span>
