@@ -15,6 +15,11 @@ import type {
   Transaksi,
   WasteLog,
 } from '../lib/supabase';
+export {
+  getExplicitOrderNumber,
+  resolveOrderNumber,
+  type OrderNumberFields,
+} from '../lib/supabase';
 
 export function formatRupiah(amount: number | null | undefined): string {
   const num = Number(amount ?? 0);

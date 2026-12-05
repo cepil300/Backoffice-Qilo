@@ -241,7 +241,14 @@ export interface Transaksi {
   cloud_id?: string | null;
   local_id?: number | null;
   user_id: string;
-  nomor_struk: string;
+  no_order?: string | null;
+  nomor_order?: string | null;
+  order_number?: string | null;
+  kode_antrean?: string | null;
+  no_transaksi?: string | null;
+  nomor_struk?: string | null;
+  catatan?: string | null;
+  keterangan?: string | null;
   tanggal: number;
   waktu?: number | null;
   subtotal?: number | null;
@@ -267,7 +274,25 @@ export interface ShiftKasir {
   cloud_id?: string | null;
   local_id?: number | null;
   user_id: string;
+  kasir_id?: string | null;
+  karyawan_id?: string | null;
+  kasir_local_id?: number | null;
+  karyawan_local_id?: number | null;
   nama_kasir?: string | null;
+  kasir?: string | null;
+  nama_karyawan?: string | null;
+  cashier_name?: string | null;
+  kasir_nama?: string | null;
+  opened_by?: string | null;
+  nama_petugas?: string | null;
+  petugas?: string | null;
+  nama?: string | null;
+  nama_perangkat?: string | null;
+  device_name?: string | null;
+  perangkat?: string | null;
+  device?: string | null;
+  nama_device?: string | null;
+  terminal?: string | null;
   modal_awal?: number | null;
   total_penjualan?: number | null;
   total_penjualan_tunai?: number | null;
@@ -275,8 +300,24 @@ export interface ShiftKasir {
   selisih_kas?: number | null;
   catatan?: string | null;
   status?: string | null;
+  status_shift?: string | null;
+  is_open?: boolean | number | string | null;
+  is_closed?: boolean | number | string | null;
+  closed?: boolean | number | string | null;
+  aktif?: boolean | number | string | null;
+  is_active?: boolean | number | string | null;
   waktu_buka?: string | number | null;
+  waktu_mulai?: string | number | null;
+  jam_buka?: string | number | null;
+  open_time?: string | number | null;
+  opened_at?: string | number | null;
+  start_time?: string | number | null;
   waktu_tutup?: string | number | null;
+  waktu_selesai?: string | number | null;
+  jam_tutup?: string | number | null;
+  close_time?: string | number | null;
+  closed_at?: string | number | null;
+  end_time?: string | number | null;
   created_at?: string | null;
   updated_at?: string | null;
 }
@@ -315,8 +356,12 @@ export interface HoldOrder {
   cloud_id?: string | null;
   local_id?: number | null;
   user_id: string;
-  kode_antrean?: string | null;
   no_order?: string | null;
+  nomor_order?: string | null;
+  order_number?: string | null;
+  kode_antrean?: string | null;
+  no_transaksi?: string | null;
+  nomor_struk?: string | null;
   nama_pelanggan?: string | null;
   nomor_meja?: string | null;
   meja?: string | null;
@@ -329,6 +374,71 @@ export interface HoldOrder {
   status?: string | null;
   created_at?: string | null;
   updated_at?: string | null;
+}
+
+export interface OrderNumberFields {
+  no_order?: string | null;
+  nomor_order?: string | null;
+  order_number?: string | null;
+  kode_antrean?: string | null;
+  no_transaksi?: string | null;
+  nomor_struk?: string | null;
+  kode_order?: string | null;
+  order_code?: string | null;
+  no_bill?: string | null;
+  nomor_bill?: string | null;
+  kode_bill?: string | null;
+  bill_number?: string | null;
+  no_antrean?: string | null;
+  nomor_antrean?: string | null;
+  queue_code?: string | null;
+  id?: string | null;
+  cloud_id?: string | null;
+  local_id?: number | null;
+}
+
+function readNonEmptyOrderField(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value);
+  }
+  return null;
+}
+
+export function getExplicitOrderNumber(record: OrderNumberFields | null | undefined): string | null {
+  if (!record) return null;
+  return (
+    readNonEmptyOrderField(record.no_order) ??
+    readNonEmptyOrderField(record.nomor_order) ??
+    readNonEmptyOrderField(record.order_number) ??
+    readNonEmptyOrderField(record.kode_antrean) ??
+    readNonEmptyOrderField(record.no_transaksi) ??
+    readNonEmptyOrderField(record.nomor_struk) ??
+    readNonEmptyOrderField(record.kode_order) ??
+    readNonEmptyOrderField(record.order_code) ??
+    readNonEmptyOrderField(record.no_bill) ??
+    readNonEmptyOrderField(record.nomor_bill) ??
+    readNonEmptyOrderField(record.kode_bill) ??
+    readNonEmptyOrderField(record.bill_number) ??
+    readNonEmptyOrderField(record.no_antrean) ??
+    readNonEmptyOrderField(record.nomor_antrean) ??
+    readNonEmptyOrderField(record.queue_code)
+  );
+}
+
+export function resolveOrderNumber(record: OrderNumberFields | null | undefined): string {
+  if (!record) return '-';
+  const explicit = getExplicitOrderNumber(record);
+  if (explicit) return explicit;
+
+  const fallbackId =
+    readNonEmptyOrderField(record.id) ??
+    readNonEmptyOrderField(record.cloud_id) ??
+    readNonEmptyOrderField(record.local_id);
+  return fallbackId ?? '-';
 }
 
 export interface PengeluaranKas {

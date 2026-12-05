@@ -119,6 +119,7 @@ const normalizeMenuItem = (m: MenuItem, cats: Kategori[]): MenuItem => {
 
 const normalizeTransaksi = (t: Transaksi): Transaksi => ({
   ...t,
+  nomor_struk: t.nomor_struk ?? '',
   tanggal: Number(t.tanggal ?? t.waktu ?? 0),
   service: Number(t.service ?? t.service_charge ?? 0),
   total_hpp: Number(t.total_hpp ?? t.total_modal ?? 0),
@@ -156,10 +157,59 @@ const normalizeWasteLog = (w: WasteLog): WasteLog => ({
 
 const normalizeShiftKasir = (s: ShiftKasir): ShiftKasir => ({
   ...s,
+  nama_kasir:
+    s.nama_kasir ??
+    s.kasir ??
+    s.nama_karyawan ??
+    s.cashier_name ??
+    s.kasir_nama ??
+    s.opened_by ??
+    s.nama_petugas ??
+    s.petugas ??
+    s.nama ??
+    null,
+  nama_perangkat:
+    s.nama_perangkat ?? s.device_name ?? s.perangkat ?? s.device ?? s.nama_device ?? s.terminal ?? null,
+  waktu_buka:
+    s.waktu_buka ??
+    s.waktu_mulai ??
+    s.jam_buka ??
+    s.open_time ??
+    s.opened_at ??
+    s.start_time ??
+    s.created_at ??
+    null,
+  waktu_tutup:
+    s.waktu_tutup ??
+    s.waktu_selesai ??
+    s.jam_tutup ??
+    s.close_time ??
+    s.closed_at ??
+    s.end_time ??
+    null,
   total_penjualan:
     s.total_penjualan ??
     Number(s.total_penjualan_tunai ?? 0) + Number(s.total_penjualan_non_tunai ?? 0),
 });
+
+async function fetchAllShiftKasir(userId: string): Promise<{ data: ShiftKasir[] | null; error: unknown }> {
+  const allRows: ShiftKasir[] = [];
+  const pageSize = 1000;
+  for (let page = 0; page < 10; page += 1) {
+    const from = page * pageSize;
+    const to = from + pageSize - 1;
+    const { data, error } = await supabase
+      .from('shift_kasir')
+      .select('*')
+      .eq('user_id', userId)
+      .range(from, to);
+    if (error) return { data: null, error };
+    const batch = (data as ShiftKasir[]) ?? [];
+    allRows.push(...batch);
+    if (batch.length < pageSize) break;
+  }
+  return { data: allRows, error: null };
+}
 
 const sortTransaksiDesc = (a: Transaksi, b: Transaksi) =>
   normalizeTimestamp(b.tanggal ?? b.waktu) - normalizeTimestamp(a.tanggal ?? a.waktu);
@@ -337,7 +387,7 @@ export default function App() {
             .from('transaksi')
             .select('*')
             .eq('user_id', userId),
-          supabase.from('shift_kasir').select('*').eq('user_id', userId).limit(150),
+          fetchAllShiftKasir(userId),
           supabase.from('log_stok').select('*').eq('user_id', userId).limit(200),
           supabase.from('hold_orders').select('*').eq('user_id', userId).limit(100),
           supabase.from('karyawan').select('*').eq('user_id', userId),
@@ -703,6 +753,7 @@ export default function App() {
               resepMenu={resepMenu}
               addOns={addOns}
               resepAddOn={resepAddOn}
+              karyawan={karyawan}
               shiftKasir={shiftKasir}
               holdOrders={holdOrders}
               loading={dataLoading}

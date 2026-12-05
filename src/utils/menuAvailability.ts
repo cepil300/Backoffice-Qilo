@@ -1,17 +1,19 @@
-import type {
-  AddOn,
-  BahanBaku,
-  Kategori,
-  MenuAddOnCrossRef,
-  MenuItem,
-  Profile,
-  ResepMenu,
+import {
+  getExplicitOrderNumber,
+  type AddOn,
+  type BahanBaku,
+  type Kategori,
+  type MenuAddOnCrossRef,
+  type MenuItem,
+  type OrderNumberFields,
+  type Profile,
+  type ResepMenu,
 } from '../lib/supabase';
 import { getSortableTimeMs } from './format';
 
 export const ONLINE_BUFFER_STOCK = 5;
 
-const QUEUE_CODE_REGEX = /\b(QL-[A-Z0-9]{4}|WEB-\d{5})\b/i;
+const QUEUE_CODE_REGEX = /(#ORD-\d+\b|\bORD-\d+\b|\bQL-[A-Z0-9]{4}\b|\bWEB-\d{5}\b)/i;
 
 export function generateDeterministicWebOrderCode(
   timestampOrSeed: number | string | null | undefined
@@ -41,7 +43,7 @@ export function extractWebOrderCodeFromText(text: string | null | undefined): st
 export function stripOrderCodeFromNote(note: string | null | undefined): string {
   if (!note) return '';
   return note
-    .replace(/^\s*\[?(?:QL-[A-Z0-9]{4}|WEB-\d{5})\]?\s*[-:·|]?\s*/i, '')
+    .replace(/^\s*\[?(?:#?ORD-\d+|QL-[A-Z0-9]{4}|WEB-\d{5})\]?\s*[-:·|]?\s*/i, '')
     .trim();
 }
 
@@ -61,28 +63,44 @@ export function formatNoteWithOrderCode(
     : `[${normalizedCode}] Pesanan Online Customer`;
 }
 
-export function resolveHoldOrderCode(order: {
-  kode_antrean?: string | null;
-  no_order?: string | null;
-  catatan?: string | null;
-  keterangan?: string | null;
-  waktu_simpan?: number | string | null;
-  local_id?: number | null;
-  created_at?: string | null;
-  updated_at?: string | null;
-  id?: string | null;
-}): string {
-  const explicit =
-    extractWebOrderCodeFromText(order.kode_antrean) ??
-    extractWebOrderCodeFromText(order.no_order) ??
-    (order.kode_antrean?.trim() ? order.kode_antrean.trim() : null) ??
-    (order.no_order?.trim() ? order.no_order.trim() : null);
+function extractOrderCodeFromItemsJson(itemsJson: string | null | undefined): string | null {
+  if (!itemsJson) return null;
+  const trimmed = itemsJson.trim();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return getExplicitOrderNumber(parsed as OrderNumberFields);
+  } catch {
+    return null;
+  }
+}
+
+export function resolveHoldOrderCode(
+  order: OrderNumberFields & {
+    catatan?: string | null;
+    keterangan?: string | null;
+    items_json?: string | null;
+    waktu_simpan?: number | string | null;
+    created_at?: string | null;
+    updated_at?: string | null;
+  }
+): string {
+  const explicit = getExplicitOrderNumber(order);
   if (explicit) return explicit;
 
   const fromNote =
     extractWebOrderCodeFromText(order.catatan) ??
     extractWebOrderCodeFromText(order.keterangan);
   if (fromNote) return fromNote;
+
+  const fromItemsJson = extractOrderCodeFromItemsJson(order.items_json);
+  if (fromItemsJson) return fromItemsJson;
+
+  const numericLocalId = Number(order.local_id);
+  if (Number.isFinite(numericLocalId) && numericLocalId > 0 && numericLocalId < 1_000_000_000) {
+    return `#ORD-${String(Math.trunc(numericLocalId)).padStart(4, '0')}`;
+  }
 
   const timestampSource =
     order.waktu_simpan ?? order.local_id ?? order.created_at ?? order.updated_at ?? order.id;

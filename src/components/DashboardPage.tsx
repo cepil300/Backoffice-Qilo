@@ -32,6 +32,7 @@ import {
   type AddOn,
   type BahanBaku,
   type HoldOrder,
+  type Karyawan,
   type MenuItem,
   type PengeluaranKas,
   type ResepAddOn,
@@ -50,8 +51,9 @@ import {
   getSortableTimeMs,
   normalizeTimestamp,
   parseTransaksiItems,
+  resolveOrderNumber,
 } from '../utils/format';
-import { resolveHoldOrderCode } from '../utils/menuAvailability';
+import { resolveHoldOrderCode, stripOrderCodeFromNote } from '../utils/menuAvailability';
 import { ConfirmModal } from './ConfirmModal';
 import { SalesChart, type DailySalesPoint } from './SalesChart';
 
@@ -68,6 +70,7 @@ interface DashboardPageProps {
   resepMenu?: ResepMenu[];
   addOns?: AddOn[];
   resepAddOn?: ResepAddOn[];
+  karyawan?: Karyawan[];
   shiftKasir?: ShiftKasir[];
   holdOrders?: HoldOrder[];
   loading: boolean;
@@ -140,6 +143,144 @@ function getWasteTime(w: WasteLog): number {
   return getSortableTimeMs(w.waktu ?? w.tanggal ?? w.created_at);
 }
 
+function hasShiftClosedTime(value?: string | number | null): boolean {
+  // Any timestamp after 1970-01-02 (avoids epoch-0 / timezone-offset placeholder dates)
+  return getSortableTimeMs(value) > 86_400_000;
+}
+
+function parseOptionalBool(value: unknown): boolean | null {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') {
+    if (value === 1) return true;
+    if (value === 0) return false;
+    return null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim().toLowerCase();
+    if (trimmed === 'true' || trimmed === '1' || trimmed === 'yes' || trimmed === 'y') return true;
+    if (trimmed === 'false' || trimmed === '0' || trimmed === 'no' || trimmed === 'n') return false;
+  }
+  return null;
+}
+
+function getShiftOpenTime(s: ShiftKasir): string | number | null | undefined {
+  return (
+    s.waktu_buka ??
+    s.waktu_mulai ??
+    s.jam_buka ??
+    s.open_time ??
+    s.opened_at ??
+    s.start_time ??
+    s.created_at ??
+    s.updated_at
+  );
+}
+
+function getShiftCloseTimeRaw(s: ShiftKasir): string | number | null | undefined {
+  return (
+    s.waktu_tutup ??
+    s.waktu_selesai ??
+    s.jam_tutup ??
+    s.close_time ??
+    s.closed_at ??
+    s.end_time
+  );
+}
+
+function getShiftCloseTime(s: ShiftKasir): string | number | null {
+  const raw = getShiftCloseTimeRaw(s);
+  return hasShiftClosedTime(raw) ? raw ?? null : null;
+}
+
+function isShiftActive(s: ShiftKasir): boolean {
+  const st = (s.status ?? s.status_shift ?? '').trim().toLowerCase();
+  if (
+    [
+      'closed',
+      'tutup',
+      'selesai',
+      'nonaktif',
+      'inactive',
+      'ended',
+      'finished',
+      '0',
+      'false',
+    ].includes(st)
+  ) {
+    return false;
+  }
+  if (
+    [
+      'open',
+      'opened',
+      'buka',
+      'aktif',
+      'active',
+      'started',
+      'running',
+      'berjalan',
+      'online',
+      '1',
+      'true',
+    ].includes(st)
+  ) {
+    return true;
+  }
+
+  const isClosedFlag = parseOptionalBool(s.is_closed ?? s.closed);
+  if (isClosedFlag !== null) return !isClosedFlag;
+
+  const isOpenFlag = parseOptionalBool(s.is_open);
+  if (isOpenFlag !== null) return isOpenFlag;
+
+  const hasCloseTime = hasShiftClosedTime(getShiftCloseTimeRaw(s));
+  const activeFlag = parseOptionalBool(s.aktif ?? s.is_active);
+  if (activeFlag !== null) return activeFlag && !hasCloseTime;
+
+  return !hasCloseTime;
+}
+
+function getShiftCashierName(s: ShiftKasir, karyawanList: Karyawan[] = []): string {
+  const direct = (
+    s.nama_kasir ??
+    s.kasir ??
+    s.nama_karyawan ??
+    s.cashier_name ??
+    s.kasir_nama ??
+    s.opened_by ??
+    s.nama_petugas ??
+    s.petugas ??
+    s.nama ??
+    ''
+  ).trim();
+  if (direct) return direct;
+
+  if (karyawanList.length > 0) {
+    const matched = karyawanList.find(
+      (k) =>
+        (s.kasir_id && (k.id === s.kasir_id || k.cloud_id === s.kasir_id)) ||
+        (s.karyawan_id && (k.id === s.karyawan_id || k.cloud_id === s.karyawan_id)) ||
+        (s.kasir_local_id && k.local_id === s.kasir_local_id) ||
+        (s.karyawan_local_id && k.local_id === s.karyawan_local_id)
+    );
+    if (matched?.nama?.trim()) return matched.nama.trim();
+  }
+
+  return 'Kasir';
+}
+
+function getShiftDeviceName(s: ShiftKasir): string {
+  return (
+    s.nama_perangkat ??
+    s.device_name ??
+    s.perangkat ??
+    s.device ??
+    s.nama_device ??
+    s.terminal ??
+    ''
+  ).trim();
+}
+
 export function DashboardPage({
   userId,
   transaksi,
@@ -150,6 +291,7 @@ export function DashboardPage({
   resepMenu = [],
   addOns = [],
   resepAddOn = [],
+  karyawan = [],
   shiftKasir = [],
   holdOrders = [],
   loading,
@@ -198,9 +340,13 @@ export function DashboardPage({
   const [deleteWasteTarget, setDeleteWasteTarget] = useState<WasteLog | null>(null);
   const [deletingWaste, setDeletingWaste] = useState(false);
 
-  // Hold Order Delete state
+  // Hold Order Detail & Delete state
+  const [selectedHoldOrder, setSelectedHoldOrder] = useState<HoldOrder | null>(null);
   const [deleteHoldTarget, setDeleteHoldTarget] = useState<HoldOrder | null>(null);
   const [deletingHold, setDeletingHold] = useState(false);
+
+  // Shift Kasir Detail modal state
+  const [selectedShift, setSelectedShift] = useState<ShiftKasir | null>(null);
 
   const isInRange = useMemo(() => {
     const now = new Date();
@@ -250,13 +396,21 @@ export function DashboardPage({
     [wasteLog, isInRange]
   );
 
-  const rangeShifts = useMemo(
-    () =>
-      shiftKasir.filter((s) =>
-        isInRange(getSortableTimeMs(s.waktu_buka ?? s.updated_at ?? s.created_at))
-      ),
-    [shiftKasir, isInRange]
-  );
+  const rangeShifts = useMemo(() => {
+    const filtered = shiftKasir.filter(
+      (s) =>
+        isInRange(getSortableTimeMs(getShiftOpenTime(s))) ||
+        (range !== 'custom' && isShiftActive(s))
+    );
+    return filtered.sort((a, b) => {
+      const aActive = isShiftActive(a) ? 1 : 0;
+      const bActive = isShiftActive(b) ? 1 : 0;
+      if (aActive !== bActive) return bActive - aActive;
+      return (
+        getSortableTimeMs(getShiftOpenTime(b)) - getSortableTimeMs(getShiftOpenTime(a))
+      );
+    });
+  }, [shiftKasir, isInRange, range]);
 
   const paymentMethods = useMemo(() => {
     const set = new Set<string>();
@@ -273,8 +427,18 @@ export function DashboardPage({
         return false;
       }
       if (!q) return true;
+      const orderCandidates = [
+        resolveOrderNumber(t),
+        t.no_order,
+        t.nomor_order,
+        t.order_number,
+        t.kode_antrean,
+        t.no_transaksi,
+        t.nomor_struk,
+        t.id,
+      ];
       return (
-        (t.nomor_struk || '').toLowerCase().includes(q) ||
+        orderCandidates.some((val) => (val || '').toLowerCase().includes(q)) ||
         (t.nama_kasir || '').toLowerCase().includes(q) ||
         (t.nama_pelanggan || '').toLowerCase().includes(q) ||
         (t.metode_bayar || '').toLowerCase().includes(q)
@@ -314,13 +478,109 @@ export function DashboardPage({
   }, [rangeFiltered, rangePengeluaran, rangeWaste]);
 
   const activeShifts = useMemo(() => {
-    return shiftKasir.filter((s) => {
-      const st = (s.status || '').toLowerCase();
-      if (st === 'closed' || st === 'tutup' || st === 'selesai') return false;
-      if (st === 'open' || st === 'buka' || st === 'aktif') return true;
-      return !s.waktu_tutup;
-    });
+    return shiftKasir
+      .filter(isShiftActive)
+      .sort(
+        (a, b) =>
+          getSortableTimeMs(getShiftOpenTime(b)) - getSortableTimeMs(getShiftOpenTime(a))
+      );
   }, [shiftKasir]);
+
+  const coWorkingCashiers = useMemo(() => {
+    if (activeShifts.length === 0) return [];
+    const openTimes = activeShifts
+      .map((s) => getSortableTimeMs(getShiftOpenTime(s)))
+      .filter((ms) => ms > 0);
+    if (openTimes.length === 0) return [];
+    const earliestOpenMs = Math.min(...openTimes);
+    const activeShiftNames = new Set(
+      activeShifts.map((s) => getShiftCashierName(s, karyawan).trim().toLowerCase())
+    );
+
+    const closedShiftIds = new Set<string>();
+    const closedShiftsByCashier = new Map<string, Array<{ openMs: number; closeMs: number }>>();
+    for (const s of shiftKasir) {
+      if (isShiftActive(s)) continue;
+      if (s.id) closedShiftIds.add(s.id);
+      if (s.cloud_id) closedShiftIds.add(s.cloud_id);
+      const nameKey = getShiftCashierName(s, karyawan).trim().toLowerCase();
+      if (!nameKey) continue;
+      const openMs = getSortableTimeMs(getShiftOpenTime(s));
+      const closeMs = getSortableTimeMs(getShiftCloseTime(s) ?? s.updated_at);
+      const list = closedShiftsByCashier.get(nameKey) ?? [];
+      list.push({ openMs, closeMs });
+      closedShiftsByCashier.set(nameKey, list);
+    }
+
+    const map = new Map<
+      string,
+      { nama: string; count: number; omzet: number; lastAt: number }
+    >();
+    for (const t of transaksi) {
+      if (t.is_void) continue;
+      const txShiftId = (t as Transaksi & { shift_id?: string | null }).shift_id;
+      if (txShiftId && closedShiftIds.has(txShiftId)) continue;
+      const txMs = normalizeTimestamp(t.tanggal ?? t.waktu);
+      if (!txMs || txMs < earliestOpenMs) continue;
+      const cashier = (t.nama_kasir || '').trim();
+      if (!cashier) continue;
+      const lowered = cashier.toLowerCase();
+      if (lowered === 'owner (backoffice)' || activeShiftNames.has(lowered)) continue;
+
+      const closedWindows = closedShiftsByCashier.get(lowered);
+      if (
+        closedWindows?.some(
+          (w) =>
+            (w.openMs === 0 || txMs >= w.openMs - 60_000) &&
+            (w.closeMs === 0 || txMs <= w.closeMs + 60_000)
+        )
+      ) {
+        continue;
+      }
+
+      const existing = map.get(lowered) ?? { nama: cashier, count: 0, omzet: 0, lastAt: 0 };
+      existing.count += 1;
+      existing.omzet += Number(t.total_bayar ?? 0);
+      if (txMs > existing.lastAt) existing.lastAt = txMs;
+      map.set(lowered, existing);
+    }
+
+    return Array.from(map.values()).sort((a, b) => b.lastAt - a.lastAt);
+  }, [activeShifts, shiftKasir, transaksi, karyawan]);
+
+  const totalActiveCashierCount = activeShifts.length + coWorkingCashiers.length;
+
+  const recentOfflineShiftsToday = useMemo(() => {
+    const now = new Date();
+    const startOfTodayMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const activeNames = new Set([
+      ...activeShifts.map((s) => getShiftCashierName(s, karyawan).trim().toLowerCase()),
+      ...coWorkingCashiers.map((cw) => cw.nama.trim().toLowerCase()),
+    ]);
+
+    const seenOfflineCashiers = new Set<string>();
+    const closedToday = shiftKasir
+      .filter((s) => {
+        if (isShiftActive(s)) return false;
+        const closeMs = getSortableTimeMs(getShiftCloseTime(s) ?? s.updated_at);
+        const openMs = getSortableTimeMs(getShiftOpenTime(s));
+        return closeMs >= startOfTodayMs || openMs >= startOfTodayMs;
+      })
+      .sort((a, b) => {
+        const aTime = getSortableTimeMs(getShiftCloseTime(a) ?? getShiftOpenTime(a));
+        const bTime = getSortableTimeMs(getShiftCloseTime(b) ?? getShiftOpenTime(b));
+        return bTime - aTime;
+      });
+
+    const result: ShiftKasir[] = [];
+    for (const s of closedToday) {
+      const nameKey = getShiftCashierName(s, karyawan).trim().toLowerCase();
+      if (activeNames.has(nameKey) || seenOfflineCashiers.has(nameKey)) continue;
+      seenOfflineCashiers.add(nameKey);
+      result.push(s);
+    }
+    return result;
+  }, [shiftKasir, activeShifts, coWorkingCashiers, karyawan]);
 
   const activeHoldOrders = useMemo(() => {
     return holdOrders.filter((h) => {
@@ -402,7 +662,7 @@ export function DashboardPage({
         : 'AKTIF';
 
       return [
-        t.nomor_struk || t.id,
+        resolveOrderNumber(t),
         formatDateTime(t.tanggal),
         t.nama_kasir || '-',
         t.nama_pelanggan || '-',
@@ -448,6 +708,7 @@ export function DashboardPage({
     }
     const headers = [
       'Kasir',
+      'Perangkat',
       'Status',
       'Waktu Buka',
       'Waktu Tutup',
@@ -456,16 +717,20 @@ export function DashboardPage({
       'Selisih Kas (Rp)',
       'Catatan',
     ];
-    const rows = rangeShifts.map((s) => [
-      s.nama_kasir || '-',
-      s.status || (s.waktu_tutup ? 'CLOSED' : 'OPEN'),
-      formatDateTime(s.waktu_buka),
-      s.waktu_tutup ? formatDateTime(s.waktu_tutup) : '-',
-      Number(s.modal_awal ?? 0),
-      Number(s.total_penjualan ?? 0),
-      Number(s.selisih_kas ?? 0),
-      s.catatan || '-',
-    ]);
+    const rows = rangeShifts.map((s) => {
+      const closeTime = getShiftCloseTime(s);
+      return [
+        getShiftCashierName(s, karyawan),
+        getShiftDeviceName(s) || '-',
+        isShiftActive(s) ? 'AKTIF' : 'OFFLINE',
+        formatDateTime(getShiftOpenTime(s)),
+        closeTime ? formatDateTime(closeTime) : '-',
+        Number(s.modal_awal ?? 0),
+        Number(s.total_penjualan ?? 0),
+        Number(s.selisih_kas ?? 0),
+        s.catatan || '-',
+      ];
+    });
     const stamp = new Date().toISOString().slice(0, 10);
     downloadCsv(`shift-kasir-qilo-${rangeSlug}-${stamp}.csv`, headers, rows);
     onNotify('success', `Berhasil mengekspor ${rangeShifts.length} riwayat shift ke CSV.`);
@@ -666,6 +931,9 @@ export function DashboardPage({
         'success',
         `Pesanan aktif "${deleteHoldTarget.nama_pelanggan || deleteHoldTarget.nomor_meja || deleteHoldTarget.meja || 'Hold Order'}" berhasil dibatalkan.`
       );
+      if (selectedHoldOrder?.id === deleteHoldTarget.id) {
+        setSelectedHoldOrder(null);
+      }
       setDeleteHoldTarget(null);
     } catch (err: unknown) {
       onNotify('error', getErrorMessage(err, 'Gagal menghapus pesanan aktif.'));
@@ -673,6 +941,21 @@ export function DashboardPage({
       setDeletingHold(false);
     }
   };
+
+  const activeHoldOrder = useMemo(() => {
+    if (!selectedHoldOrder) return null;
+    return holdOrders.find((h) => h.id === selectedHoldOrder.id) ?? selectedHoldOrder;
+  }, [selectedHoldOrder, holdOrders]);
+
+  const parsedHoldOrder = useMemo(() => {
+    if (!activeHoldOrder) return null;
+    return parseTransaksiItems(activeHoldOrder.items_json);
+  }, [activeHoldOrder]);
+
+  const activeShiftDetail = useMemo(() => {
+    if (!selectedShift) return null;
+    return shiftKasir.find((s) => s.id === selectedShift.id) ?? selectedShift;
+  }, [selectedShift, shiftKasir]);
 
   const activeReceipt = useMemo(() => {
     if (!selectedReceipt) return null;
@@ -706,7 +989,7 @@ export function DashboardPage({
       );
 
       const { items } = parseTransaksiItems(activeReceipt.items_json);
-      const strukLabel = activeReceipt.nomor_struk || activeReceipt.id;
+      const strukLabel = resolveOrderNumber(activeReceipt);
       let restoredCount = 0;
 
       // Track live running balances per entity during this void batch for accurate log_stok
@@ -1085,31 +1368,185 @@ export function DashboardPage({
 
       {/* Multi-Device Active Shifts & Detailed Hold Orders Monitoring */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        <div className="bg-white border border-[#DCE7F0] rounded-2xl p-5 flex flex-col justify-between">
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <div className="flex items-center gap-2 text-xs font-semibold text-[#475569]">
-                <UserCheck className="w-4 h-4 text-[#00A2E8]" />
-                <span>Shift Kasir Aktif</span>
-              </div>
-              <p className="mt-2 text-xl font-bold text-[#0F172A] font-mono tabular-nums">
-                {activeShifts.length} perangkat aktif
-              </p>
+        <div className="bg-white border border-[#DCE7F0] rounded-2xl p-5 flex flex-col">
+          <div className="flex items-center justify-between gap-3 mb-3">
+            <div className="flex items-center gap-2">
+              <UserCheck className="w-4 h-4 text-[#00A2E8]" />
+              <h2 className="text-sm font-semibold text-[#0F172A]">
+                Shift Kasir Aktif ({totalActiveCashierCount})
+              </h2>
             </div>
-            {activeShifts[0]?.modal_awal !== undefined && activeShifts[0]?.modal_awal !== null && (
-              <div className="text-right shrink-0">
-                <span className="text-[11px] text-[#64748B] block">Modal Awal</span>
-                <span className="text-sm font-mono font-semibold text-[#0077AD]">
-                  {formatRupiah(activeShifts[0].modal_awal)}
-                </span>
-              </div>
+            {activeShifts.length > 0 && (
+              <span className="text-xs font-mono font-semibold text-[#0077AD]">
+                Modal:{' '}
+                {formatRupiah(
+                  activeShifts.reduce((acc, s) => acc + Number(s.modal_awal ?? 0), 0)
+                )}
+              </span>
             )}
           </div>
-          <p className="mt-3 text-xs text-[#64748B]">
-            {activeShifts.length > 0
-              ? `Kasir bertugas: ${activeShifts.map((s) => s.nama_kasir || 'Kasir').join(', ')}`
-              : `${shiftKasir.length} riwayat shift tersinkron`}
-          </p>
+
+          {totalActiveCashierCount === 0 && recentOfflineShiftsToday.length === 0 ? (
+            <div className="py-2 space-y-1.5">
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 text-[10px] font-semibold bg-slate-100 text-slate-600 border border-slate-200 rounded">
+                  OFFLINE
+                </span>
+                <p className="text-xs text-[#64748B]">
+                  Semua kasir sedang offline saat ini.
+                </p>
+              </div>
+              <p className="text-[11px] text-[#94A3B8]">
+                {shiftKasir.length} riwayat shift tersinkron
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2.5 max-h-60 overflow-y-auto pr-1">
+              {activeShifts.map((shift) => {
+                const cashierName = getShiftCashierName(shift, karyawan);
+                const deviceName = getShiftDeviceName(shift);
+                const openTime = getShiftOpenTime(shift);
+                const modalAwal = Number(shift.modal_awal ?? 0);
+                const totalSales = Number(shift.total_penjualan ?? 0);
+                return (
+                  <div
+                    key={shift.id}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => setSelectedShift(shift)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setSelectedShift(shift);
+                      }
+                    }}
+                    className="p-3 rounded-xl bg-[#F4F8FB] border border-[#DCE7F0] hover:bg-white hover:border-[#00A2E8] transition-colors cursor-pointer space-y-1.5 text-left focus:outline-none focus:ring-2 focus:ring-[#00A2E8]/40"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-sm font-semibold text-[#0F172A] truncate">
+                            {cashierName}
+                          </span>
+                          <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 rounded">
+                            AKTIF
+                          </span>
+                        </div>
+                        {deviceName && (
+                          <span className="text-[11px] text-[#475569] block truncate">
+                            {deviceName}
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-[11px] font-medium text-[#0077AD] whitespace-nowrap shrink-0">
+                        {formatElapsedDuration(openTime)}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[#E6EEF5] text-xs">
+                      <span className="text-[11px] font-mono text-[#64748B] truncate">
+                        Buka {formatDateTime(openTime)}
+                      </span>
+                      <div className="text-right font-mono tabular-nums shrink-0">
+                        <span className="font-semibold text-[#0F172A]">
+                          {formatRupiah(modalAwal)}
+                        </span>
+                        {totalSales > 0 && (
+                          <span className="block text-[10px] text-[#0077AD]">
+                            Omzet {formatRupiah(totalSales)}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+
+              {coWorkingCashiers.map((cw) => (
+                <div
+                  key={`coworker-${cw.nama.toLowerCase()}`}
+                  className="p-3 rounded-xl bg-[#F4F8FB] border border-[#DCE7F0] space-y-1.5 text-left"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-sm font-semibold text-[#0F172A] truncate">
+                          {cw.nama}
+                        </span>
+                        <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 rounded">
+                          AKTIF
+                        </span>
+                      </div>
+                      <span className="text-[11px] text-[#64748B] block truncate">
+                        Bertugas pada shift berjalan
+                      </span>
+                    </div>
+                    <span className="text-[11px] font-medium text-[#0077AD] whitespace-nowrap shrink-0">
+                      {cw.count} trx
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[#E6EEF5] text-xs">
+                    <span className="text-[11px] font-mono text-[#64748B] truncate">
+                      Terakhir {formatDateTime(cw.lastAt)}
+                    </span>
+                    <span className="font-mono font-semibold text-[#0077AD] shrink-0">
+                      {formatRupiah(cw.omzet)}
+                    </span>
+                  </div>
+                </div>
+              ))}
+
+              {recentOfflineShiftsToday.map((shift) => {
+                const cashierName = getShiftCashierName(shift, karyawan);
+                const deviceName = getShiftDeviceName(shift);
+                const closeTime = getShiftCloseTime(shift) ?? getShiftOpenTime(shift);
+                const totalSales = Number(shift.total_penjualan ?? 0);
+                return (
+                  <div
+                    key={shift.id}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => setSelectedShift(shift)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setSelectedShift(shift);
+                      }
+                    }}
+                    className="p-3 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] hover:bg-white hover:border-[#94A3B8] transition-colors cursor-pointer space-y-1.5 text-left focus:outline-none focus:ring-2 focus:ring-[#00A2E8]/40"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-sm font-semibold text-[#334155] truncate">
+                            {cashierName}
+                          </span>
+                          <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-slate-100 text-slate-600 border border-slate-200 rounded">
+                            OFFLINE
+                          </span>
+                        </div>
+                        {deviceName && (
+                          <span className="text-[11px] text-[#64748B] block truncate">
+                            {deviceName}
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-[11px] font-mono font-semibold text-[#475569] shrink-0">
+                        {formatRupiah(totalSales)}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[#E2E8F0] text-[11px] font-mono text-[#64748B]">
+                      <span className="truncate">Tutup {formatDateTime(closeTime)}</span>
+                      <span className="shrink-0">
+                        Modal {formatRupiah(shift.modal_awal ?? 0)}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Hold Orders Open Bill Widget */}
@@ -1150,7 +1587,16 @@ export function DashboardPage({
                 return (
                   <div
                     key={hold.id}
-                    className="p-3.5 rounded-xl bg-[#F4F8FB] border border-[#DCE7F0] flex flex-col justify-between gap-2"
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => setSelectedHoldOrder(hold)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setSelectedHoldOrder(hold);
+                      }
+                    }}
+                    className="p-3.5 rounded-xl bg-[#F4F8FB] border border-[#DCE7F0] hover:bg-white hover:border-[#00A2E8] transition-colors cursor-pointer flex flex-col justify-between gap-2 text-left focus:outline-none focus:ring-2 focus:ring-[#00A2E8]/40"
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
@@ -1167,7 +1613,10 @@ export function DashboardPage({
                       </div>
                       <button
                         type="button"
-                        onClick={() => setDeleteHoldTarget(hold)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setDeleteHoldTarget(hold);
+                        }}
                         title="Batalkan / hapus pesanan menggantung"
                         aria-label={`Hapus pesanan ${hold.nama_pelanggan || meja || hold.id}`}
                         className="p-1 text-[#64748B] hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors shrink-0"
@@ -1175,12 +1624,6 @@ export function DashboardPage({
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
                     </div>
-
-                    {holdItems.length > 0 && (
-                      <p className="text-xs text-[#475569] line-clamp-2">
-                        {holdItems.map((hi) => `${hi.qty}x ${hi.nama}`).join(', ')}
-                      </p>
-                    )}
 
                     <div className="flex items-center justify-between pt-1.5 border-t border-[#E6EEF5] text-xs">
                       <span className="text-[#64748B]">{holdItems.length} item</span>
@@ -1273,7 +1716,7 @@ export function DashboardPage({
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Cari no. struk, kasir, pelanggan..."
+                    placeholder="Cari no. order / struk, kasir, pelanggan..."
                     className="w-full pl-9 pr-3 py-2 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
                   />
                 </div>
@@ -1357,7 +1800,7 @@ export function DashboardPage({
                           <td className="py-3 px-5 font-mono text-xs font-semibold whitespace-nowrap">
                             <div className="flex items-center gap-2">
                               <span className={trx.is_void ? 'line-through text-red-700' : 'text-[#0077AD]'}>
-                                {trx.nomor_struk || trx.id}
+                                {resolveOrderNumber(trx)}
                               </span>
                               {trx.is_void && (
                                 <span className="px-1.5 py-0.5 text-[10px] font-bold bg-red-100 text-red-700 border border-red-200 rounded">
@@ -1603,9 +2046,16 @@ export function DashboardPage({
         {subTab === 'shift' && (
           <>
             <div className="p-5 sm:p-6 border-b border-[#E6EEF5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <p className="text-xs text-[#475569]">
-                Menampilkan {rangeShifts.length} riwayat shift kasir pada rentang terpilih
-              </p>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <p className="text-xs text-[#475569]">
+                  Menampilkan {rangeShifts.length} riwayat shift kasir pada rentang terpilih
+                </p>
+                {totalActiveCashierCount > 0 && (
+                  <span className="px-2 py-0.5 text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-md">
+                    {totalActiveCashierCount} kasir sedang aktif
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={handleExportShiftCsv}
@@ -1625,47 +2075,64 @@ export function DashboardPage({
                     <th className="py-3 px-4 whitespace-nowrap">Waktu Buka</th>
                     <th className="py-3 px-4 whitespace-nowrap">Waktu Tutup</th>
                     <th className="py-3 px-4 text-right whitespace-nowrap">Modal Awal</th>
+                    <th className="py-3 px-4 text-right whitespace-nowrap">Total Penjualan</th>
                     <th className="py-3 px-5 text-right whitespace-nowrap">Selisih Kas</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#EAF1F7] text-sm">
                   {rangeShifts.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="py-12 px-6 text-center text-xs text-[#64748B]">
+                      <td colSpan={7} className="py-12 px-6 text-center text-xs text-[#64748B]">
                         Belum ada data shift kasir pada rentang waktu ini.
                       </td>
                     </tr>
                   ) : (
                     rangeShifts.map((s) => {
-                      const isClosed =
-                        (s.status || '').toLowerCase() === 'closed' ||
-                        (s.status || '').toLowerCase() === 'tutup' ||
-                        Boolean(s.waktu_tutup);
+                      const active = isShiftActive(s);
+                      const isClosed = !active;
                       const selisih = Number(s.selisih_kas ?? 0);
+                      const totalPenjualan = Number(s.total_penjualan ?? 0);
+                      const deviceName = getShiftDeviceName(s);
+                      const openTime = getShiftOpenTime(s);
+                      const closeTime = getShiftCloseTime(s);
                       return (
-                        <tr key={s.id} className="hover:bg-[#F4F8FB] transition-colors">
-                          <td className="py-3 px-5 font-semibold text-[#0F172A] whitespace-nowrap">
-                            {s.nama_kasir || 'Kasir'}
+                        <tr
+                          key={s.id}
+                          onClick={() => setSelectedShift(s)}
+                          className="hover:bg-[#F4F8FB] transition-colors cursor-pointer"
+                        >
+                          <td className="py-3 px-5 whitespace-nowrap">
+                            <span className="font-semibold text-[#0F172A] block">
+                              {getShiftCashierName(s, karyawan)}
+                            </span>
+                            {deviceName && (
+                              <span className="text-[11px] text-[#64748B] block">
+                                {deviceName}
+                              </span>
+                            )}
                           </td>
                           <td className="py-3 px-4 whitespace-nowrap">
                             <span
                               className={`px-2 py-0.5 text-xs font-semibold rounded-md border ${
                                 isClosed
-                                  ? 'bg-[#F4F8FB] text-[#475569] border-[#DCE7F0]'
+                                  ? 'bg-slate-100 text-slate-600 border-slate-200'
                                   : 'bg-emerald-50 text-emerald-700 border-emerald-200'
                               }`}
                             >
-                              {isClosed ? 'TUTUP' : 'AKTIF'}
+                              {isClosed ? 'OFFLINE' : 'AKTIF'}
                             </span>
                           </td>
                           <td className="py-3 px-4 text-xs font-mono text-[#475569] whitespace-nowrap">
-                            {formatDateTime(s.waktu_buka)}
+                            {formatDateTime(openTime)}
                           </td>
                           <td className="py-3 px-4 text-xs font-mono text-[#475569] whitespace-nowrap">
-                            {s.waktu_tutup ? formatDateTime(s.waktu_tutup) : '-'}
+                            {closeTime ? formatDateTime(closeTime) : '-'}
                           </td>
                           <td className="py-3 px-4 text-right font-mono tabular-nums text-[#0F172A] whitespace-nowrap">
                             {formatRupiah(s.modal_awal)}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums text-[#0077AD] font-semibold whitespace-nowrap">
+                            {formatRupiah(totalPenjualan)}
                           </td>
                           <td
                             className={`py-3 px-5 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${
@@ -2086,7 +2553,7 @@ export function DashboardPage({
                   )}
                 </div>
                 <p className="text-xs text-[#475569] mt-1 font-mono">
-                  {activeReceipt.nomor_struk || activeReceipt.id} ·{' '}
+                  {resolveOrderNumber(activeReceipt)} ·{' '}
                   {formatDateTime(activeReceipt.tanggal)}
                 </p>
               </div>
@@ -2287,6 +2754,326 @@ export function DashboardPage({
                 type="button"
                 onClick={() => setSelectedReceipt(null)}
                 disabled={voiding}
+                className="px-5 py-2 text-sm font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-xl transition-colors"
+              >
+                Tutup
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Hold Order / Open Bill Detail Modal */}
+      {activeHoldOrder && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="hold-order-modal-title"
+          onClick={() => setSelectedHoldOrder(null)}
+        >
+          <div
+            className="w-full max-w-lg bg-white border border-[#DCE7F0] rounded-2xl shadow-xl overflow-hidden flex flex-col max-h-[90vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-4 px-6 py-5 border-b border-[#E6EEF5]">
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 id="hold-order-modal-title" className="text-lg font-bold text-[#0F172A]">
+                    Detail Pesanan Aktif
+                  </h3>
+                  <span className="px-2 py-0.5 text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200 rounded-md">
+                    Open Bill
+                  </span>
+                </div>
+                <p className="text-xs text-[#475569] mt-1 font-mono">
+                  {resolveHoldOrderCode(activeHoldOrder)} ·{' '}
+                  {formatDateTime(
+                    activeHoldOrder.waktu_simpan ??
+                      activeHoldOrder.updated_at ??
+                      activeHoldOrder.created_at
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedHoldOrder(null)}
+                aria-label="Tutup detail pesanan aktif"
+                className="p-1.5 rounded-lg text-[#64748B] hover:text-[#0F172A] hover:bg-[#F4F8FB] transition-colors"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 overflow-y-auto space-y-5">
+              {/* Metadata Summary */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 text-sm pb-4 border-b border-[#E6EEF5]">
+                <div>
+                  <span className="text-xs text-[#64748B] block">Pemesan</span>
+                  <span className="font-semibold text-[#0F172A]">
+                    {activeHoldOrder.nama_pelanggan || 'Pelanggan'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-xs text-[#64748B] block">Meja / Tipe</span>
+                  <span className="font-semibold text-[#0F172A]">
+                    {activeHoldOrder.nomor_meja || activeHoldOrder.meja || '-'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-xs text-[#64748B] block">Menunggu</span>
+                  <span className="font-semibold text-amber-700">
+                    {formatElapsedDuration(
+                      activeHoldOrder.waktu_simpan ??
+                        activeHoldOrder.updated_at ??
+                        activeHoldOrder.created_at
+                    )}
+                  </span>
+                </div>
+              </div>
+
+              {(() => {
+                const cleanedNote = stripOrderCodeFromNote(
+                  activeHoldOrder.catatan ?? activeHoldOrder.keterangan
+                );
+                if (!cleanedNote || cleanedNote === 'Pesanan Online Customer') return null;
+                return (
+                  <div className="p-3.5 rounded-xl bg-[#F4F8FB] border border-[#DCE7F0] text-xs text-[#0F172A]">
+                    <span className="font-semibold text-[#475569] block mb-0.5">
+                      Catatan Pesanan
+                    </span>
+                    <span>{cleanedNote}</span>
+                  </div>
+                );
+              })()}
+
+              {/* Parsed Items List */}
+              <div>
+                <h4 className="text-xs font-semibold text-[#475569] mb-2.5">
+                  Daftar Item Pesanan
+                </h4>
+                {parsedHoldOrder && !parsedHoldOrder.parseError && parsedHoldOrder.items.length > 0 ? (
+                  <div className="border border-[#E6EEF5] rounded-xl overflow-hidden">
+                    <table className="w-full text-sm">
+                      <thead className="bg-[#F4F8FB] text-xs text-[#475569] border-b border-[#E6EEF5]">
+                        <tr>
+                          <th className="py-2.5 px-3.5 text-left font-semibold">Item</th>
+                          <th className="py-2.5 px-2.5 text-center font-semibold">Qty</th>
+                          <th className="py-2.5 px-3.5 text-right font-semibold">Subtotal</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#EAF1F7]">
+                        {parsedHoldOrder.items.map((item, idx) => (
+                          <tr key={idx}>
+                            <td className="py-2.5 px-3.5">
+                              <span className="font-medium text-[#0F172A] block">{item.nama}</span>
+                              <span className="text-xs text-[#64748B] font-mono tabular-nums">
+                                {formatRupiah(item.harga)} / pcs
+                              </span>
+                              {item.add_ons && item.add_ons.length > 0 && (
+                                <span className="block text-xs text-[#475569] mt-0.5">
+                                  Add-on: {item.add_ons.map((a) => a.nama).join(', ')}
+                                </span>
+                              )}
+                              {item.catatan && (
+                                <span className="block text-xs text-[#0077AD] mt-0.5">
+                                  Catatan: {item.catatan}
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-2.5 text-center font-mono tabular-nums text-[#0F172A]">
+                              {item.qty}
+                            </td>
+                            <td className="py-2.5 px-3.5 text-right font-mono tabular-nums font-semibold text-[#0F172A]">
+                              {formatRupiah(item.subtotal)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="p-4 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5] text-xs text-[#475569]">
+                    <p className="font-medium text-[#0F172A] mb-1">
+                      {parsedHoldOrder?.parseError
+                        ? 'Format JSON item tidak standar'
+                        : 'Tidak ada rincian item pada pesanan ini'}
+                    </p>
+                    {activeHoldOrder.items_json && (
+                      <pre className="mt-2 p-2.5 bg-white border border-[#DCE7F0] rounded-lg font-mono text-[11px] overflow-x-auto text-[#0F172A]">
+                        {activeHoldOrder.items_json}
+                      </pre>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Totals Summary */}
+              <div className="pt-4 border-t border-[#E6EEF5] space-y-2 text-sm">
+                <div className="flex items-center justify-between text-[#475569]">
+                  <span>Total Porsi</span>
+                  <span className="font-mono tabular-nums">
+                    {formatNumber(
+                      parsedHoldOrder?.items.reduce((sum, item) => sum + item.qty, 0) ?? 0
+                    )}{' '}
+                    item
+                  </span>
+                </div>
+                <div className="flex items-center justify-between pt-2 border-t border-dashed border-[#CBD9E6] text-base font-bold text-[#0F172A]">
+                  <span>Total Estimasi</span>
+                  <span className="font-mono tabular-nums text-[#0077AD]">
+                    {formatRupiah(
+                      Number(activeHoldOrder.total_estimasi ?? activeHoldOrder.total ?? 0)
+                    )}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="px-6 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5] flex items-center justify-between gap-3">
+              <div>
+                {userId && (
+                  <button
+                    type="button"
+                    onClick={() => setDeleteHoldTarget(activeHoldOrder)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-red-700 bg-white hover:bg-red-50 border border-red-200 rounded-xl transition-colors"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Batalkan Pesanan
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedHoldOrder(null)}
+                className="px-5 py-2 text-sm font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-xl transition-colors"
+              >
+                Tutup
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Shift Kasir Detail Modal */}
+      {activeShiftDetail && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#0F172A]/45 backdrop-blur-[2px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="shift-detail-modal-title"
+          onClick={() => setSelectedShift(null)}
+        >
+          <div
+            className="w-full max-w-md bg-white border border-[#DCE7F0] rounded-2xl shadow-xl overflow-hidden flex flex-col max-h-[90vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-4 px-6 py-5 border-b border-[#E6EEF5]">
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 id="shift-detail-modal-title" className="text-lg font-bold text-[#0F172A]">
+                    Detail Shift Kasir
+                  </h3>
+                  <span
+                    className={`px-2 py-0.5 text-xs font-semibold rounded-md border ${
+                      isShiftActive(activeShiftDetail)
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : 'bg-slate-100 text-slate-600 border-slate-200'
+                    }`}
+                  >
+                    {isShiftActive(activeShiftDetail) ? 'AKTIF' : 'OFFLINE'}
+                  </span>
+                </div>
+                <p className="text-xs text-[#475569] mt-1">
+                  {getShiftCashierName(activeShiftDetail, karyawan)}
+                  {getShiftDeviceName(activeShiftDetail)
+                    ? ` · ${getShiftDeviceName(activeShiftDetail)}`
+                    : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedShift(null)}
+                aria-label="Tutup detail shift kasir"
+                className="p-1.5 rounded-lg text-[#64748B] hover:text-[#0F172A] hover:bg-[#F4F8FB] transition-colors"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 overflow-y-auto space-y-4">
+              <div className="grid grid-cols-2 gap-4 text-sm pb-4 border-b border-[#E6EEF5]">
+                <div>
+                  <span className="text-xs text-[#64748B] block">Waktu Buka</span>
+                  <span className="font-mono text-xs font-semibold text-[#0F172A]">
+                    {formatDateTime(getShiftOpenTime(activeShiftDetail))}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-xs text-[#64748B] block">
+                    {getShiftCloseTime(activeShiftDetail) ? 'Waktu Tutup' : 'Durasi Berjalan'}
+                  </span>
+                  <span className="font-mono text-xs font-semibold text-[#0F172A]">
+                    {getShiftCloseTime(activeShiftDetail)
+                      ? formatDateTime(getShiftCloseTime(activeShiftDetail))
+                      : formatElapsedDuration(getShiftOpenTime(activeShiftDetail))}
+                  </span>
+                </div>
+              </div>
+
+              <div className="space-y-2.5 text-sm">
+                <div className="flex items-center justify-between text-[#475569]">
+                  <span>Modal Awal</span>
+                  <span className="font-mono tabular-nums font-semibold text-[#0F172A]">
+                    {formatRupiah(activeShiftDetail.modal_awal ?? 0)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[#475569]">
+                  <span>Penjualan Tunai</span>
+                  <span className="font-mono tabular-nums">
+                    {formatRupiah(activeShiftDetail.total_penjualan_tunai ?? 0)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[#475569]">
+                  <span>Penjualan Non-Tunai</span>
+                  <span className="font-mono tabular-nums">
+                    {formatRupiah(activeShiftDetail.total_penjualan_non_tunai ?? 0)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between pt-2 border-t border-dashed border-[#CBD9E6] font-semibold text-[#0F172A]">
+                  <span>Total Penjualan</span>
+                  <span className="font-mono tabular-nums text-[#0077AD]">
+                    {formatRupiah(activeShiftDetail.total_penjualan ?? 0)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between pt-1 text-[#475569]">
+                  <span>Selisih Kas</span>
+                  <span
+                    className={`font-mono tabular-nums font-semibold ${
+                      Number(activeShiftDetail.selisih_kas ?? 0) < 0
+                        ? 'text-red-600'
+                        : Number(activeShiftDetail.selisih_kas ?? 0) > 0
+                          ? 'text-emerald-700'
+                          : 'text-[#475569]'
+                    }`}
+                  >
+                    {formatRupiah(activeShiftDetail.selisih_kas ?? 0)}
+                  </span>
+                </div>
+              </div>
+
+              {activeShiftDetail.catatan && (
+                <div className="p-3.5 rounded-xl bg-[#F4F8FB] border border-[#DCE7F0] text-xs text-[#0F172A]">
+                  <span className="font-semibold text-[#475569] block mb-0.5">Catatan Shift</span>
+                  <span>{activeShiftDetail.catatan}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="px-6 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5] flex justify-end">
+              <button
+                type="button"
+                onClick={() => setSelectedShift(null)}
                 className="px-5 py-2 text-sm font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-xl transition-colors"
               >
                 Tutup
