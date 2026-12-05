@@ -2,8 +2,6 @@ import { useEffect, useMemo, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   Check,
-  ChevronDown,
-  ChevronUp,
   Copy,
   Download,
   ExternalLink,
@@ -35,7 +33,6 @@ import {
   computeMenuAvailability,
   encodeCatalogSnapshot,
   normalizeWhatsappPhone,
-  PUBLIC_ONLINE_MENU_SQL,
 } from '../utils/menuAvailability';
 import { ConfirmModal } from './ConfirmModal';
 
@@ -74,8 +71,6 @@ export function OnlineMenuPage({
   const [snapshotHash, setSnapshotHash] = useState('');
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copiedUrl, setCopiedUrl] = useState(false);
-  const [copiedSql, setCopiedSql] = useState(false);
-  const [sqlGuideOpen, setSqlGuideOpen] = useState(false);
   const [deleteHoldTarget, setDeleteHoldTarget] = useState<HoldOrder | null>(null);
   const [deletingHold, setDeletingHold] = useState(false);
 
@@ -147,7 +142,7 @@ export function OnlineMenuPage({
     let outOfStockCount = 0;
     for (const m of activeMenus) {
       const avail = computeMenuAvailability(m, resepMenu, bahanBaku);
-      if (avail.isAvailable) availableCount += 1;
+      if (avail.isAvailableOnline) availableCount += 1;
       else outOfStockCount += 1;
     }
     return {
@@ -167,17 +162,6 @@ export function OnlineMenuPage({
       setTimeout(() => setCopiedUrl(false), 2000);
     } catch {
       onNotify('error', 'Gagal menyalin tautan ke clipboard.');
-    }
-  };
-
-  const handleCopySql = async () => {
-    try {
-      await navigator.clipboard.writeText(PUBLIC_ONLINE_MENU_SQL);
-      setCopiedSql(true);
-      onNotify('success', 'Script SQL yang diperbarui berhasil disalin.');
-      setTimeout(() => setCopiedSql(false), 2200);
-    } catch {
-      onNotify('error', 'Gagal menyalin script SQL.');
     }
   };
 
@@ -225,7 +209,7 @@ export function OnlineMenuPage({
 
       ctx.fillStyle = '#0F172A';
       ctx.font = '600 24px "Plus Jakarta Sans", sans-serif';
-      ctx.fillText('Scan QR untuk melihat menu & memesan', width / 2, 750);
+      ctx.fillText('Scan QR untuk pesan · Bayar di kasir', width / 2, 750);
 
       ctx.fillStyle = '#64748B';
       ctx.font = '400 18px "Plus Jakarta Sans", sans-serif';
@@ -271,7 +255,7 @@ export function OnlineMenuPage({
             Online Menu Pelanggan
           </h1>
           <p className="text-sm text-[#475569] mt-1">
-            Bagikan tautan atau QR Code meja agar pelanggan dapat melihat katalog menu dan mengirim pesanan.
+            Bagikan tautan atau QR Code meja agar pelanggan dapat melihat menu, mengirim pesanan ke kasir, dan membayar di kasir.
           </p>
         </div>
 
@@ -375,7 +359,7 @@ export function OnlineMenuPage({
               </span>
             </div>
             <div className="p-3 rounded-xl bg-[#F4F8FB] border border-[#E6EEF5]">
-              <span className="text-[#64748B] block">Stok Habis</span>
+              <span className="text-[#64748B] block">Habis / Pesan di Kasir</span>
               <span className="text-base font-mono tabular-nums font-bold text-[#0F172A] mt-0.5 block">
                 {formatNumber(catalogStats.outOfStockCount)}
               </span>
@@ -526,60 +510,6 @@ export function OnlineMenuPage({
                 </div>
               );
             })}
-          </div>
-        )}
-      </section>
-
-      {/* Supabase Public RPC Optional Setup Guide (Fixed for user's exact schema) */}
-      <section className="bg-white border border-[#DCE7F0] rounded-2xl overflow-hidden">
-        <button
-          type="button"
-          onClick={() => setSqlGuideOpen((v) => !v)}
-          className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-[#F4F8FB] transition-colors"
-        >
-          <div>
-            <h2 className="text-sm font-semibold text-[#0F172A]">
-              Script SQL Opsional untuk Live Sync &amp; Antrean Kasir Tanpa Login
-            </h2>
-            <p className="text-xs text-[#64748B] mt-0.5">
-              Sudah disesuaikan dengan skema kolom terbaru (<code className="font-mono">menus.stok</code>,{' '}
-              <code className="font-mono">kategori_local_id</code>, <code className="font-mono">hold_orders</code>) agar tidak error kolom hilang.
-            </p>
-          </div>
-          {sqlGuideOpen ? (
-            <ChevronUp className="w-4 h-4 text-[#64748B] shrink-0" />
-          ) : (
-            <ChevronDown className="w-4 h-4 text-[#64748B] shrink-0" />
-          )}
-        </button>
-
-        {sqlGuideOpen && (
-          <div className="px-6 pb-6 pt-2 border-t border-[#E6EEF5] space-y-3">
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-xs text-[#475569]">
-                Ganti script RPC lama di Supabase SQL Editor dengan versi terbaru ini jika ingin mode live database publik aktif:
-              </span>
-              <button
-                type="button"
-                onClick={handleCopySql}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#0077AD] bg-[#E8F7FE] hover:bg-[#D5EFFC] rounded-lg shrink-0"
-              >
-                {copiedSql ? (
-                  <>
-                    <Check className="w-3.5 h-3.5 text-emerald-600" />
-                    SQL Tersalin
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-3.5 h-3.5" />
-                    Salin Script SQL
-                  </>
-                )}
-              </button>
-            </div>
-            <pre className="p-4 rounded-xl bg-[#0F172A] text-[#E2E8F0] text-[11px] font-mono overflow-x-auto max-h-64 leading-relaxed">
-              {PUBLIC_ONLINE_MENU_SQL}
-            </pre>
           </div>
         )}
       </section>

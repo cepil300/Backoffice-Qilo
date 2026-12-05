@@ -8,11 +8,17 @@ import type {
   ResepMenu,
 } from '../lib/supabase';
 
+export const ONLINE_BUFFER_STOCK = 5;
+
 export interface MenuAvailabilityInfo {
   isRacikan: boolean;
   isAvailable: boolean;
+  isAvailableOnline: boolean;
+  stokAktual: number;
+  maxOnlineQty: number;
   availablePortions: number;
   hasRecipe: boolean;
+  hasStockLimit: boolean;
 }
 
 export function getRecipesForMenu(menu: MenuItem, resepMenu: ResepMenu[]): ResepMenu[] {
@@ -61,12 +67,18 @@ export function computeMenuAvailability(
       : menu.pakai_resep === false;
 
   if (isProdukJadi) {
-    const stok = Math.max(0, Math.floor(Number(menu.stok_langsung ?? menu.stok ?? 0)));
+    const stokAktual = Math.max(0, Math.floor(Number(menu.stok_langsung ?? menu.stok ?? 0)));
+    const maxOnlineQty = Math.max(0, Math.floor(stokAktual) - ONLINE_BUFFER_STOCK);
+    const isAvailableOnline = maxOnlineQty > 0;
     return {
       isRacikan: false,
-      isAvailable: stok > 0,
-      availablePortions: stok,
+      isAvailable: isAvailableOnline,
+      isAvailableOnline,
+      stokAktual,
+      maxOnlineQty,
+      availablePortions: stokAktual,
       hasRecipe: false,
+      hasStockLimit: true,
     };
   }
 
@@ -75,8 +87,12 @@ export function computeMenuAvailability(
     return {
       isRacikan: true,
       isAvailable: true,
-      availablePortions: 0,
+      isAvailableOnline: true,
+      stokAktual: 9999,
+      maxOnlineQty: 9999,
+      availablePortions: 9999,
       hasRecipe: false,
+      hasStockLimit: false,
     };
   }
 
@@ -101,8 +117,12 @@ export function computeMenuAvailability(
     return {
       isRacikan: true,
       isAvailable: true,
-      availablePortions: 0,
+      isAvailableOnline: true,
+      stokAktual: 9999,
+      maxOnlineQty: 9999,
+      availablePortions: 9999,
       hasRecipe: false,
+      hasStockLimit: false,
     };
   }
 
@@ -112,13 +132,194 @@ export function computeMenuAvailability(
     if (p < minPortions) minPortions = p;
   }
 
-  const availablePortions = Number.isFinite(minPortions) ? Math.max(0, minPortions) : 0;
+  const stokAktual = Number.isFinite(minPortions) ? Math.max(0, Math.floor(minPortions)) : 0;
+  const maxOnlineQty = Math.max(0, Math.floor(stokAktual) - ONLINE_BUFFER_STOCK);
+  const isAvailableOnline = maxOnlineQty > 0;
   return {
     isRacikan: true,
-    isAvailable: availablePortions > 0,
-    availablePortions,
+    isAvailable: isAvailableOnline,
+    isAvailableOnline,
+    stokAktual,
+    maxOnlineQty,
+    availablePortions: stokAktual,
     hasRecipe: true,
+    hasStockLimit: true,
   };
+}
+
+export interface CartStockCheckItem {
+  menu: MenuItem;
+  qty: number;
+}
+
+export interface CartStockValidationResult {
+  valid: boolean;
+  errorMessage: string | null;
+}
+
+function getAggregatedMenuIngredientNeeds(
+  menu: MenuItem,
+  resepMenu: ResepMenu[],
+  bahanBaku: Pick<BahanBaku, 'id' | 'cloud_id' | 'local_id' | 'stok'>[]
+): Map<string, { stok: number; perPortion: number }> {
+  const needs = new Map<string, { stok: number; perPortion: number }>();
+  const isProdukJadi =
+    typeof menu.is_produk_jadi === 'boolean'
+      ? menu.is_produk_jadi
+      : menu.pakai_resep === false;
+  if (isProdukJadi) return needs;
+
+  const linkedRecipes = getRecipesForMenu(menu, resepMenu);
+  for (const r of linkedRecipes) {
+    const qty = Number(r.jumlah ?? r.jumlah_pakai ?? r.takaran ?? 0);
+    if (!Number.isFinite(qty) || qty <= 0) continue;
+    const bahan = findBahanForRecipe(r, bahanBaku);
+    if (!bahan) continue;
+    const prev = needs.get(bahan.id);
+    if (prev) {
+      prev.perPortion += qty;
+    } else {
+      needs.set(bahan.id, { stok: Math.max(0, Number(bahan.stok ?? 0)), perPortion: qty });
+    }
+  }
+  return needs;
+}
+
+/**
+ * Menghitung sisa kuota tambahan yang masih boleh dipesan online untuk sebuah menu,
+ * memperhitungkan semua item dengan menu yang sama (beda varian/catatan/add-on)
+ * maupun menu lain di keranjang yang berbagi bahan baku yang sama.
+ */
+export function getRemainingOnlineQuotaForMenu(
+  targetMenu: MenuItem,
+  cartItems: CartStockCheckItem[],
+  resepMenu: ResepMenu[],
+  bahanBaku: Pick<BahanBaku, 'id' | 'cloud_id' | 'local_id' | 'stok'>[],
+  excludeCartKey?: string
+): number {
+  const avail = computeMenuAvailability(targetMenu, resepMenu, bahanBaku);
+  if (!avail.isAvailableOnline) return 0;
+  if (!avail.hasStockLimit) return 9999;
+
+  const filteredCart = excludeCartKey
+    ? cartItems.filter((item) => (item as { key?: string }).key !== excludeCartKey)
+    : cartItems;
+
+  const existingSameMenuQty = filteredCart
+    .filter((item) => item.menu.id === targetMenu.id)
+    .reduce((sum, item) => sum + Math.max(0, item.qty), 0);
+
+  let remainingByMenu = Math.max(0, avail.maxOnlineQty - existingSameMenuQty);
+  if (remainingByMenu <= 0 || !avail.isRacikan || !avail.hasRecipe) {
+    return remainingByMenu;
+  }
+
+  // Hitung pemakaian bahan baku oleh item lain di keranjang
+  const usedBahanMap = new Map<string, number>();
+  const maxBufferNeedMap = new Map<string, number>();
+
+  for (const item of filteredCart) {
+    if (item.qty <= 0) continue;
+    const itemNeeds = getAggregatedMenuIngredientNeeds(item.menu, resepMenu, bahanBaku);
+    for (const [bahanId, { perPortion }] of itemNeeds.entries()) {
+      usedBahanMap.set(bahanId, (usedBahanMap.get(bahanId) ?? 0) + perPortion * item.qty);
+      const prevBuf = maxBufferNeedMap.get(bahanId) ?? 0;
+      if (perPortion > prevBuf) maxBufferNeedMap.set(bahanId, perPortion);
+    }
+  }
+
+  const targetNeeds = getAggregatedMenuIngredientNeeds(targetMenu, resepMenu, bahanBaku);
+  for (const [bahanId, { stok, perPortion }] of targetNeeds.entries()) {
+    if (perPortion <= 0) continue;
+    const alreadyUsed = usedBahanMap.get(bahanId) ?? 0;
+    const bufferPerPortion = Math.max(perPortion, maxBufferNeedMap.get(bahanId) ?? 0);
+    const minReservedStock = ONLINE_BUFFER_STOCK * bufferPerPortion;
+    const freeStock = Math.max(0, stok - alreadyUsed - minReservedStock);
+    const maxAdditionalFromBahan = Math.floor((freeStock + 1e-9) / perPortion);
+    if (maxAdditionalFromBahan < remainingByMenu) {
+      remainingByMenu = Math.max(0, maxAdditionalFromBahan);
+    }
+  }
+
+  return Math.max(0, remainingByMenu);
+}
+
+/**
+ * Validasi ulang seluruh isi keranjang sebelum submit order agar total qty
+ * (termasuk varian add-on berbeda dan pemakaian bahan baku bersama)
+ * tidak melanggar batas stokAktual - ONLINE_BUFFER_STOCK.
+ */
+export function validateCartAgainstBufferStock(
+  cartItems: CartStockCheckItem[],
+  resepMenu: ResepMenu[],
+  bahanBaku: Pick<BahanBaku, 'id' | 'cloud_id' | 'local_id' | 'stok'>[]
+): CartStockValidationResult {
+  if (cartItems.length === 0) {
+    return { valid: false, errorMessage: 'Keranjang pesanan masih kosong.' };
+  }
+
+  const qtyByMenu = new Map<string, { menu: MenuItem; totalQty: number }>();
+  for (const item of cartItems) {
+    if (item.qty <= 0) continue;
+    const prev = qtyByMenu.get(item.menu.id);
+    if (prev) {
+      prev.totalQty += item.qty;
+    } else {
+      qtyByMenu.set(item.menu.id, { menu: item.menu, totalQty: item.qty });
+    }
+  }
+
+  for (const { menu, totalQty } of qtyByMenu.values()) {
+    const avail = computeMenuAvailability(menu, resepMenu, bahanBaku);
+    if (!avail.hasStockLimit) continue;
+    if (!avail.isAvailableOnline || avail.maxOnlineQty <= 0) {
+      return {
+        valid: false,
+        errorMessage: `Menu "${menu.nama}" sedang habis untuk pemesanan online (tersedia di kasir).`,
+      };
+    }
+    if (totalQty > avail.maxOnlineQty) {
+      return {
+        valid: false,
+        errorMessage: `Jumlah "${menu.nama}" (${totalQty} porsi) melebihi batas maksimal online (${avail.maxOnlineQty} porsi).`,
+      };
+    }
+  }
+
+  // Validasi kumulatif bahan baku antar menu racikan di keranjang
+  const usedBahanMap = new Map<string, { stok: number; used: number; bufferNeed: number; menuNames: Set<string> }>();
+  for (const item of cartItems) {
+    if (item.qty <= 0) continue;
+    const needs = getAggregatedMenuIngredientNeeds(item.menu, resepMenu, bahanBaku);
+    for (const [bahanId, { stok, perPortion }] of needs.entries()) {
+      const prev = usedBahanMap.get(bahanId);
+      if (prev) {
+        prev.used += perPortion * item.qty;
+        if (perPortion > prev.bufferNeed) prev.bufferNeed = perPortion;
+        prev.menuNames.add(item.menu.nama);
+      } else {
+        usedBahanMap.set(bahanId, {
+          stok,
+          used: perPortion * item.qty,
+          bufferNeed: perPortion,
+          menuNames: new Set([item.menu.nama]),
+        });
+      }
+    }
+  }
+
+  for (const entry of usedBahanMap.values()) {
+    const maxAllowedStock = entry.stok - ONLINE_BUFFER_STOCK * entry.bufferNeed;
+    if (entry.used > maxAllowedStock + 1e-6) {
+      const affected = Array.from(entry.menuNames).join(', ');
+      return {
+        valid: false,
+        errorMessage: `Total kombinasi pesanan untuk menu (${affected}) melebihi batas stok bahan baku online.`,
+      };
+    }
+  }
+
+  return { valid: true, errorMessage: null };
 }
 
 export function getAddOnsForMenu(
@@ -167,7 +368,7 @@ export function normalizeWhatsappPhone(rawPhone: string | null | undefined): str
 }
 
 interface CompactCatalogPayload {
-  v: 1;
+  v: 1 | 2;
   s: string;
   g?: string;
   a?: string;
@@ -176,7 +377,7 @@ interface CompactCatalogPayload {
   sv?: number;
   c: string[];
   ao: Array<[string, number]>;
-  m: Array<[string, number, number, 0 | 1, number[]?]>;
+  m: Array<[string, number, number, number, number[]?]>;
 }
 
 export interface DecodedCatalogSnapshot {
@@ -246,18 +447,22 @@ export async function encodeCatalogSnapshot(input: {
       .map((ao) => addonIdxMap.get(ao.id))
       .filter((i): i is number => i !== undefined);
 
+    const encodedStock = !avail.hasStockLimit
+      ? 9999
+      : Math.max(0, Math.min(9999, Math.floor(avail.stokAktual)));
+
     const tuple: CompactCatalogPayload['m'][number] = [
       m.nama,
       catIdx,
       Math.max(0, Math.round(Number(m.harga_jual ?? 0))),
-      avail.isAvailable ? 1 : 0,
+      encodedStock,
     ];
     if (linked.length > 0) tuple.push(linked);
     return tuple;
   });
 
   const payload: CompactCatalogPayload = {
-    v: 1,
+    v: 2,
     s: input.profile?.nama_toko?.trim() || 'Kedai Qilo',
     ...(input.profile?.tagline_toko?.trim() ? { g: input.profile.tagline_toko.trim() } : {}),
     ...(input.profile?.alamat_toko?.trim() ? { a: input.profile.alamat_toko.trim() } : {}),
@@ -312,7 +517,9 @@ export async function decodeCatalogSnapshot(
     }
 
     const parsed = JSON.parse(jsonStr) as CompactCatalogPayload;
-    if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.m)) return null;
+    if (!parsed || (parsed.v !== 1 && parsed.v !== 2) || !Array.isArray(parsed.m)) {
+      return null;
+    }
 
     const profile: Profile = {
       id: storeId,
@@ -351,6 +558,8 @@ export async function decodeCatalogSnapshot(
     parsed.m.forEach(([nama, catIdx, harga, avail, linkedAddOnIdxs], idx) => {
       const menuId = `snap-menu-${idx}`;
       const catName = parsed.c?.[catIdx] || 'Umum';
+      const resolvedStock =
+        parsed.v === 1 ? (avail ? 999 : 0) : Math.max(0, Math.floor(Number(avail ?? 0)));
       menus.push({
         id: menuId,
         local_id: idx + 1,
@@ -363,8 +572,8 @@ export async function decodeCatalogSnapshot(
         pakai_resep: false,
         has_add_on: Boolean(linkedAddOnIdxs && linkedAddOnIdxs.length > 0),
         is_produk_jadi: true,
-        stok_langsung: avail ? 999 : 0,
-        stok: avail ? 999 : 0,
+        stok_langsung: resolvedStock,
+        stok: resolvedStock,
         aktif: true,
         updated_at: null,
       });

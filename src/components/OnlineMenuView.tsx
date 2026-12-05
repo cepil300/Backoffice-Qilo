@@ -1,24 +1,21 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   ArrowLeft,
+  Banknote,
   Check,
   CheckCircle2,
   Coffee,
   Copy,
   Loader2,
-  MapPin,
   MessageCircle,
   Minus,
-  Phone,
   Plus,
   RefreshCw,
   Search,
   ShoppingBag,
   Trash2,
-  UtensilsCrossed,
   X,
 } from 'lucide-react';
-import coffeeBarInterior from '../assets/images/coffee_bar_interior_1796096032911.jpg';
 import {
   adaptiveMutate,
   generateCloudId,
@@ -38,7 +35,9 @@ import {
   computeMenuAvailability,
   decodeCatalogSnapshot,
   getAddOnsForMenu,
+  getRemainingOnlineQuotaForMenu,
   normalizeWhatsappPhone,
+  validateCartAgainstBufferStock,
 } from '../utils/menuAvailability';
 
 export interface OnlineMenuInitialData {
@@ -118,7 +117,6 @@ export function OnlineMenuView({
 }: OnlineMenuViewProps) {
   const [loading, setLoading] = useState(!initialData);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [heroImgFailed, setHeroImgFailed] = useState(false);
   const [usingSnapshotFallback, setUsingSnapshotFallback] = useState(false);
 
   const [storeProfile, setStoreProfile] = useState<Profile | null>(
@@ -162,6 +160,17 @@ export function OnlineMenuView({
   const [confirmedOrder, setConfirmedOrder] =
     useState<ConfirmedOrderSummary | null>(null);
   const [justAddedId, setJustAddedId] = useState<string | null>(null);
+  const [stockNotice, setStockNotice] = useState<string | null>(null);
+
+  const showStockLimitNotice = useCallback(
+    (msg = 'Stok tinggal 5 porsi, khusus pesan langsung di kasir ya') => {
+      setStockNotice(msg);
+      setTimeout(() => {
+        setStockNotice((curr) => (curr === msg ? null : curr));
+      }, 2800);
+    },
+    []
+  );
 
   useEffect(() => {
     setTableNumber(initialTable);
@@ -437,7 +446,23 @@ export function OnlineMenuView({
     qty: number,
     selectedAddOns: AddOn[],
     note: string
-  ) => {
+  ): boolean => {
+    const remainingQuota = getRemainingOnlineQuotaForMenu(
+      menu,
+      cart,
+      resepMenu,
+      bahanBaku
+    );
+    if (remainingQuota <= 0) {
+      showStockLimitNotice('Stok tinggal 5 porsi, khusus pesan langsung di kasir ya');
+      return false;
+    }
+
+    const qtyToAdd = Math.min(Math.max(1, qty), remainingQuota);
+    if (qtyToAdd < qty) {
+      showStockLimitNotice('Stok tinggal 5 porsi, khusus pesan langsung di kasir ya');
+    }
+
     const cleanNote = note.trim();
     const sortedAddonIds = selectedAddOns
       .map((a) => a.id)
@@ -446,16 +471,24 @@ export function OnlineMenuView({
     const key = `${menu.id}::${sortedAddonIds}::${cleanNote.toLowerCase()}`;
 
     setCart((prev) => {
+      const liveRemaining = getRemainingOnlineQuotaForMenu(
+        menu,
+        prev,
+        resepMenu,
+        bahanBaku
+      );
+      if (liveRemaining <= 0) return prev;
+      const safeAdd = Math.min(qtyToAdd, liveRemaining);
       const idx = prev.findIndex((c) => c.key === key);
       if (idx >= 0) {
-        return prev.map((c, i) => (i === idx ? { ...c, qty: c.qty + qty } : c));
+        return prev.map((c, i) => (i === idx ? { ...c, qty: c.qty + safeAdd } : c));
       }
       return [
         ...prev,
         {
           key,
           menu,
-          qty,
+          qty: safeAdd,
           selectedAddOns,
           catatan: cleanNote,
         },
@@ -466,9 +499,24 @@ export function OnlineMenuView({
     setTimeout(() => {
       setJustAddedId((curr) => (curr === menu.id ? null : curr));
     }, 900);
+    return true;
   };
 
   const handleCardAction = (menu: MenuItem, linkedAddOns: AddOn[], openAlways = false) => {
+    const avail = computeMenuAvailability(menu, resepMenu, bahanBaku);
+    if (!avail.isAvailableOnline) return;
+
+    const remainingQuota = getRemainingOnlineQuotaForMenu(
+      menu,
+      cart,
+      resepMenu,
+      bahanBaku
+    );
+    if (remainingQuota <= 0) {
+      showStockLimitNotice('Stok tinggal 5 porsi, khusus pesan langsung di kasir ya');
+      return;
+    }
+
     if (!openAlways && linkedAddOns.length === 0) {
       addToCart(menu, 1, [], '');
       return;
@@ -482,12 +530,48 @@ export function OnlineMenuView({
   const handleConfirmDetailModal = (e: FormEvent) => {
     e.preventDefault();
     if (!detailMenu) return;
+    const remainingQuota = getRemainingOnlineQuotaForMenu(
+      detailMenu,
+      cart,
+      resepMenu,
+      bahanBaku
+    );
+    if (remainingQuota <= 0) {
+      showStockLimitNotice('Stok tinggal 5 porsi, khusus pesan langsung di kasir ya');
+      setDetailMenu(null);
+      return;
+    }
     const chosenAddOns = addOns.filter((ao) => detailAddonIds.includes(ao.id));
-    addToCart(detailMenu, Math.max(1, detailQty), chosenAddOns, detailNote);
+    addToCart(
+      detailMenu,
+      Math.min(Math.max(1, detailQty), remainingQuota),
+      chosenAddOns,
+      detailNote
+    );
     setDetailMenu(null);
   };
 
   const updateCartQty = (key: string, delta: number) => {
+    if (delta > 0) {
+      const target = cart.find((c) => c.key === key);
+      if (!target) return;
+      const remaining = getRemainingOnlineQuotaForMenu(
+        target.menu,
+        cart,
+        resepMenu,
+        bahanBaku
+      );
+      if (remaining <= 0) {
+        showStockLimitNotice('Stok tinggal 5 porsi, khusus pesan langsung di kasir ya');
+        return;
+      }
+      const allowedDelta = Math.min(delta, remaining);
+      setCart((prev) =>
+        prev.map((c) => (c.key === key ? { ...c, qty: c.qty + allowedDelta } : c))
+      );
+      return;
+    }
+
     setCart((prev) =>
       prev
         .map((c) => (c.key === key ? { ...c, qty: c.qty + delta } : c))
@@ -508,6 +592,7 @@ export function OnlineMenuView({
       orderType === 'DINE_IN'
         ? `Tipe: Dine In${tableNumber.trim() ? ` (Meja ${tableNumber.trim()})` : ''}`
         : 'Tipe: Take Away',
+      'Pembayaran: Bayar di Kasir',
       '',
       'Daftar Pesanan:',
     ];
@@ -544,7 +629,7 @@ export function OnlineMenuView({
         `Pajak (${cartSummary.pajakPct}%): ${formatRupiah(cartSummary.pajakAmount)}`
       );
     }
-    lines.push(`Total Estimasi: ${formatRupiah(cartSummary.grandTotal)}`);
+    lines.push(`Total Bayar di Kasir: ${formatRupiah(cartSummary.grandTotal)}`);
     return lines.join('\n');
   };
 
@@ -579,6 +664,66 @@ export function OnlineMenuView({
 
     setSubmittingOrder(true);
     setSubmitNotice(null);
+
+    // Validasi ulang stok & buffer online sebelum mengirim pesanan
+    let latestMenus = menus;
+    let latestResep = resepMenu;
+    let latestBahan = bahanBaku;
+
+    if (!usingSnapshotFallback && storeId) {
+      try {
+        const { data: freshRpc } = await supabase.rpc('get_public_online_menu', {
+          p_user_id: storeId,
+        });
+        if (freshRpc && typeof freshRpc === 'object') {
+          const payload = freshRpc as {
+            kategori?: Kategori[];
+            menus?: MenuItem[];
+            resep_menu?: ResepMenu[];
+            bahan_baku?: Pick<BahanBaku, 'id' | 'cloud_id' | 'local_id' | 'stok'>[];
+          };
+          const freshCats = (payload.kategori ?? kategoriList).slice().sort(sortKategori);
+          if (Array.isArray(payload.menus)) {
+            latestMenus = payload.menus
+              .filter((m) => m.aktif !== false)
+              .map((m) => normalizePublicMenu(m, freshCats));
+            setMenus(latestMenus);
+          }
+          if (Array.isArray(payload.resep_menu)) {
+            latestResep = payload.resep_menu.map((r) => ({
+              ...r,
+              bahan_local_id: r.bahan_local_id ?? r.bahan_baku_local_id ?? null,
+            }));
+            setResepMenu(latestResep);
+          }
+          if (Array.isArray(payload.bahan_baku)) {
+            latestBahan = payload.bahan_baku;
+            setBahanBaku(latestBahan);
+          }
+        }
+      } catch {
+        // Gunakan state lokal terakhir jika refresh gagal
+      }
+    }
+
+    const cartWithLatestMenu = cart.map((item) => {
+      const freshMenu = latestMenus.find((m) => m.id === item.menu.id);
+      return freshMenu ? { ...item, menu: freshMenu } : item;
+    });
+
+    const validation = validateCartAgainstBufferStock(
+      cartWithLatestMenu,
+      latestResep,
+      latestBahan
+    );
+    if (!validation.valid) {
+      setSubmitNotice(
+        validation.errorMessage ||
+          'Jumlah pesanan melebihi sisa stok online yang tersedia.'
+      );
+      setSubmittingOrder(false);
+      return;
+    }
 
     const payloadItems = cart.map((item) => {
       const baseMenuPrice = Math.max(0, Math.round(Number(item.menu.harga_jual ?? 0)));
@@ -724,6 +869,14 @@ export function OnlineMenuView({
     return base + addonSum;
   }, [detailMenu, addOns, detailAddonIds]);
 
+  const detailRemainingQuota = useMemo(
+    () =>
+      detailMenu
+        ? getRemainingOnlineQuotaForMenu(detailMenu, cart, resepMenu, bahanBaku)
+        : 0,
+    [detailMenu, cart, resepMenu, bahanBaku]
+  );
+
   return (
     <div className="min-h-screen bg-[#F4F8FB] text-[#0F172A] flex flex-col">
       {/* Preview Banner (only when owner previews inside Backoffice) */}
@@ -743,12 +896,19 @@ export function OnlineMenuView({
 
       {/* Storefront Top Bar (Strict 3-zone contract) */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-xs border-b border-[#DCE7F0]">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
           <a
             href="#katalog-menu"
-            className="text-lg font-bold tracking-tight text-[#0F172A] whitespace-nowrap shrink-0 truncate max-w-[190px] sm:max-w-xs"
+            className="min-w-0 flex items-center gap-2 shrink-0 max-w-[200px] sm:max-w-xs"
           >
-            {storeName}
+            <span className="text-base sm:text-lg font-bold tracking-tight text-[#0F172A] truncate">
+              {storeName}
+            </span>
+            {initialTable && (
+              <span className="text-[11px] font-semibold text-[#0077AD] bg-[#E8F7FE] px-2 py-0.5 rounded-md shrink-0">
+                Meja {initialTable}
+              </span>
+            )}
           </a>
 
           <nav
@@ -785,7 +945,7 @@ export function OnlineMenuView({
                 setConfirmedOrder(null);
                 setCartOpen(true);
               }}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-xl transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-xl transition-colors whitespace-nowrap shrink-0"
             >
               <ShoppingBag className="w-4 h-4" />
               <span>Keranjang</span>
@@ -797,107 +957,26 @@ export function OnlineMenuView({
         </div>
       </header>
 
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-8">
-        {/* Hero Banner */}
-        <section className="relative rounded-2xl overflow-hidden border border-[#DCE7F0] bg-[#0F172A] min-h-[210px] sm:min-h-[250px] flex items-end">
-          {!heroImgFailed ? (
-            <img
-              src={coffeeBarInterior}
-              alt={storeName}
-              referrerPolicy="no-referrer"
-              onError={() => setHeroImgFailed(true)}
-              className="absolute inset-0 w-full h-full object-cover"
-            />
-          ) : (
-            <div className="absolute inset-0 bg-gradient-to-br from-[#0F172A] via-[#1E293B] to-[#0077AD]" />
-          )}
-          <div className="absolute inset-0 bg-gradient-to-t from-[#0F172A]/90 via-[#0F172A]/55 to-[#0F172A]/25" />
-
-          <div className="relative z-10 w-full p-6 sm:p-8 flex flex-col sm:flex-row sm:items-end justify-between gap-4 text-white">
-            <div className="space-y-2 max-w-2xl">
-              <div className="flex flex-wrap items-center gap-2 text-xs text-white/80">
-                <span>Menu Online</span>
-                {initialTable && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-semibold text-white">
-                      Meja {initialTable}
-                    </span>
-                  </>
-                )}
-                {storeProfile?.pajak_aktif && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span>Pajak {storeProfile.pajak_persen ?? 0}%</span>
-                  </>
-                )}
-              </div>
-
-              <h1
-                className="text-2xl sm:text-4xl font-bold tracking-tight text-white"
-                style={{ textWrap: 'balance' }}
-              >
-                {storeName}
-              </h1>
-
-              {storeProfile?.tagline_toko && (
-                <p className="text-sm sm:text-base text-white/90 leading-relaxed">
-                  {storeProfile.tagline_toko}
-                </p>
-              )}
-
-              {(storeProfile?.alamat_toko || storeProfile?.telepon_toko) && (
-                <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-1 text-xs text-white/85">
-                  {storeProfile.alamat_toko && (
-                    <span className="inline-flex items-center gap-1.5">
-                      <MapPin className="w-3.5 h-3.5 shrink-0" />
-                      <span>{storeProfile.alamat_toko}</span>
-                    </span>
-                  )}
-                  {storeProfile.telepon_toko && (
-                    <span className="inline-flex items-center gap-1.5">
-                      <Phone className="w-3.5 h-3.5 shrink-0" />
-                      <span>{storeProfile.telepon_toko}</span>
-                    </span>
-                  )}
-                </div>
-              )}
-            </div>
-
-            <button
-              type="button"
-              onClick={() =>
-                document
-                  .getElementById('katalog-menu')
-                  ?.scrollIntoView({ behavior: 'smooth' })
-              }
-              className="inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-white text-[#0F172A] hover:bg-[#E8F7FE] text-sm font-semibold rounded-xl transition-colors whitespace-nowrap shrink-0 self-start sm:self-end"
-            >
-              <UtensilsCrossed className="w-4 h-4 text-[#00A2E8]" />
-              Pilih Menu
-            </button>
-          </div>
-        </section>
-
+      <main className="flex-1 max-w-6xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-6">
         {/* Search & Category Controls */}
-        <section id="katalog-menu" className="space-y-4">
-          <div className="bg-white border border-[#DCE7F0] rounded-2xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <section id="katalog-menu" className="space-y-3">
+          <div className="bg-white border border-[#DCE7F0] rounded-xl p-3 flex flex-col md:flex-row md:items-center justify-between gap-2.5">
             <div className="relative flex-1 max-w-md">
-              <Search className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Search className="w-4 h-4 text-[#64748B] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Cari menu kopi, non-kopi, atau makanan..."
-                className="w-full pl-10 pr-4 py-2.5 text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-xl text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
+                className="w-full pl-9 pr-3 py-2 text-xs sm:text-sm bg-[#F4F8FB] border border-[#CBD9E6] rounded-lg text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00A2E8]"
               />
             </div>
 
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-1 md:pb-0">
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 md:pb-0">
               <button
                 type="button"
                 onClick={() => setSelectedCategory('ALL')}
-                className={`px-3.5 py-2 text-xs font-semibold rounded-xl transition-colors whitespace-nowrap shrink-0 ${
+                className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
                   selectedCategory === 'ALL'
                     ? 'bg-[#00A2E8] text-white'
                     : 'bg-[#F4F8FB] text-[#475569] hover:text-[#0F172A] border border-[#E6EEF5]'
@@ -910,7 +989,7 @@ export function OnlineMenuView({
                   key={cat}
                   type="button"
                   onClick={() => setSelectedCategory(cat)}
-                  className={`px-3.5 py-2 text-xs font-semibold rounded-xl transition-colors whitespace-nowrap shrink-0 ${
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
                     selectedCategory === cat
                       ? 'bg-[#00A2E8] text-white'
                       : 'bg-[#F4F8FB] text-[#475569] hover:text-[#0F172A] border border-[#E6EEF5]'
@@ -922,26 +1001,25 @@ export function OnlineMenuView({
             </div>
           </div>
 
-          {/* Menu Grid */}
+          {/* Menu List */}
           {loading ? (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3">
               {Array.from({ length: 6 }).map((_, i) => (
                 <div
                   key={i}
-                  className="bg-white border border-[#DCE7F0] rounded-2xl p-5 space-y-4 animate-pulse"
+                  className="bg-white border border-[#DCE7F0] rounded-xl p-3 flex items-center justify-between gap-3 animate-pulse"
                 >
-                  <div className="h-3 w-20 bg-[#E4EDF5] rounded" />
-                  <div className="h-5 w-40 bg-[#E4EDF5] rounded" />
-                  <div className="h-3 w-28 bg-[#E4EDF5] rounded" />
-                  <div className="pt-3 border-t border-[#EAF1F7] flex items-center justify-between">
-                    <div className="h-5 w-24 bg-[#E4EDF5] rounded" />
-                    <div className="h-9 w-24 bg-[#E4EDF5] rounded-xl" />
+                  <div className="space-y-1.5 flex-1">
+                    <div className="h-2.5 w-20 bg-[#E4EDF5] rounded" />
+                    <div className="h-4 w-36 bg-[#E4EDF5] rounded" />
+                    <div className="h-3.5 w-20 bg-[#E4EDF5] rounded" />
                   </div>
+                  <div className="h-8 w-24 bg-[#E4EDF5] rounded-lg shrink-0" />
                 </div>
               ))}
             </div>
           ) : loadError ? (
-            <div className="bg-white border border-[#DCE7F0] rounded-2xl p-8 text-center space-y-3">
+            <div className="bg-white border border-[#DCE7F0] rounded-xl p-8 text-center space-y-3">
               <Coffee className="w-10 h-10 text-[#00A2E8]/70 mx-auto" />
               <h2 className="text-base font-semibold text-[#0F172A]">
                 Menu Online Belum Dapat Dimuat
@@ -959,8 +1037,8 @@ export function OnlineMenuView({
               </button>
             </div>
           ) : filteredMenus.length === 0 ? (
-            <div className="bg-white border border-[#DCE7F0] rounded-2xl p-10 text-center space-y-2">
-              <Coffee className="w-9 h-9 text-[#00A2E8]/60 mx-auto" />
+            <div className="bg-white border border-[#DCE7F0] rounded-xl p-8 text-center space-y-2">
+              <Coffee className="w-8 h-8 text-[#00A2E8]/60 mx-auto" />
               <p className="text-sm font-semibold text-[#0F172A]">
                 {activeMenus.length === 0
                   ? 'Menu toko belum tersedia'
@@ -971,9 +1049,15 @@ export function OnlineMenuView({
               </p>
             </div>
           ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3">
               {filteredMenus.map(({ menu, availability, linkedAddOns }) => {
                 const isJustAdded = justAddedId === menu.id;
+                const isAvailableOnline = availability.isAvailableOnline;
+                const isCashierOnly = !isAvailableOnline && availability.stokAktual > 0;
+                const remainingAddable = isAvailableOnline
+                  ? getRemainingOnlineQuotaForMenu(menu, cart, resepMenu, bahanBaku)
+                  : 0;
+                const isMaxReached = isAvailableOnline && remainingAddable <= 0;
                 const qtyInCart = cart
                   .filter((c) => c.menu.id === menu.id)
                   .reduce((sum, c) => sum + c.qty, 0);
@@ -981,79 +1065,96 @@ export function OnlineMenuView({
                 return (
                   <article
                     key={menu.id}
-                    className={`bg-white border border-[#DCE7F0] rounded-2xl p-5 flex flex-col justify-between gap-4 transition-transform duration-150 ${
-                      availability.isAvailable
-                        ? 'hover:-translate-y-0.5 hover:border-[#94D4F4]'
-                        : 'opacity-70'
+                    className={`bg-white border border-[#DCE7F0] rounded-xl px-3.5 py-2.5 flex flex-col justify-center gap-1.5 transition-colors duration-150 ${
+                      isAvailableOnline
+                        ? 'hover:border-[#94D4F4]'
+                        : 'opacity-80'
                     }`}
                   >
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between gap-2 text-xs text-[#64748B]">
-                        <span className="truncate">{menu.kategori || 'Menu'}</span>
-                        {qtyInCart > 0 && (
-                          <span className="font-mono font-semibold text-[#0077AD] shrink-0">
-                            {qtyInCart} di keranjang
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[#64748B]">
+                          <span className="truncate max-w-[120px]">
+                            {menu.kategori || 'Menu'}
                           </span>
-                        )}
-                      </div>
+                          <span aria-hidden="true">·</span>
+                          {isAvailableOnline || isCashierOnly ? (
+                            <span className="text-emerald-700 font-medium">
+                              Tersedia
+                            </span>
+                          ) : (
+                            <span className="text-red-600 font-medium">Habis</span>
+                          )}
+                          {linkedAddOns.length > 0 && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>{linkedAddOns.length} opsi</span>
+                            </>
+                          )}
+                          {qtyInCart > 0 && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono font-semibold text-[#0077AD]">
+                                {qtyInCart}x di keranjang
+                              </span>
+                            </>
+                          )}
+                        </div>
 
-                      <button
-                        type="button"
-                        disabled={!availability.isAvailable}
-                        onClick={() => handleCardAction(menu, linkedAddOns, true)}
-                        className="text-left w-full group disabled:cursor-not-allowed"
-                      >
-                        <h3 className="text-base font-semibold text-[#0F172A] group-hover:text-[#0077AD] transition-colors leading-snug">
-                          {menu.nama}
-                        </h3>
-                      </button>
-
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-[#64748B]">
-                        <span
-                          className={
-                            availability.isAvailable
-                              ? 'text-emerald-700 font-medium'
-                              : 'text-red-600 font-medium'
-                          }
+                        <button
+                          type="button"
+                          disabled={!isAvailableOnline || isMaxReached}
+                          onClick={() => handleCardAction(menu, linkedAddOns, true)}
+                          className="text-left w-full group disabled:cursor-not-allowed block"
                         >
-                          {availability.isAvailable ? 'Tersedia' : 'Stok Habis'}
+                          <h3 className="text-sm font-semibold text-[#0F172A] group-hover:text-[#0077AD] transition-colors leading-snug truncate">
+                            {menu.nama}
+                          </h3>
+                        </button>
+
+                        <span className="block text-xs sm:text-sm font-mono tabular-nums font-bold text-[#0F172A]">
+                          {formatRupiah(menu.harga_jual)}
                         </span>
-                        {linkedAddOns.length > 0 && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span>{linkedAddOns.length} opsi tambahan</span>
-                          </>
-                        )}
                       </div>
-                    </div>
 
-                    <div className="pt-3 border-t border-[#EAF1F7] flex items-center justify-between gap-3">
-                      <span className="text-base font-mono tabular-nums font-bold text-[#0F172A]">
-                        {formatRupiah(menu.harga_jual)}
-                      </span>
-
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {availability.isAvailable ? (
+                      <div className="shrink-0">
+                        {isAvailableOnline ? (
                           linkedAddOns.length > 0 ? (
                             <button
                               type="button"
+                              disabled={isMaxReached}
                               onClick={() => handleCardAction(menu, linkedAddOns, true)}
-                              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#00A2E8] hover:bg-[#008AC7] rounded-xl transition-colors whitespace-nowrap"
+                              className={`inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                                isMaxReached
+                                  ? 'text-amber-800 bg-amber-50 border border-amber-200 cursor-not-allowed'
+                                  : 'text-white bg-[#00A2E8] hover:bg-[#008AC7]'
+                              }`}
                             >
-                              <Plus className="w-3.5 h-3.5" />
-                              Pilih Opsi
+                              {isMaxReached ? (
+                                'Pesan di Kasir'
+                              ) : (
+                                <>
+                                  <Plus className="w-3.5 h-3.5" />
+                                  Pilih Opsi
+                                </>
+                              )}
                             </button>
                           ) : (
                             <button
                               type="button"
+                              disabled={isMaxReached}
                               onClick={() => handleCardAction(menu, linkedAddOns, false)}
-                              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl transition-colors whitespace-nowrap ${
-                                isJustAdded
-                                  ? 'bg-emerald-600 text-white'
-                                  : 'bg-[#00A2E8] hover:bg-[#008AC7] text-white'
+                              className={`inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                                isMaxReached
+                                  ? 'text-amber-800 bg-amber-50 border border-amber-200 cursor-not-allowed'
+                                  : isJustAdded
+                                    ? 'bg-emerald-600 text-white'
+                                    : 'bg-[#00A2E8] hover:bg-[#008AC7] text-white'
                               }`}
                             >
-                              {isJustAdded ? (
+                              {isMaxReached ? (
+                                'Pesan di Kasir'
+                              ) : isJustAdded ? (
                                 <>
                                   <Check className="w-3.5 h-3.5" />
                                   Ditambah
@@ -1070,13 +1171,29 @@ export function OnlineMenuView({
                           <button
                             type="button"
                             disabled
-                            className="px-3.5 py-2 text-xs font-semibold text-[#64748B] bg-[#F4F8FB] border border-[#DCE7F0] rounded-xl cursor-not-allowed whitespace-nowrap"
+                            className={`px-3 py-1.5 text-xs font-semibold rounded-lg cursor-not-allowed whitespace-nowrap ${
+                              isCashierOnly
+                                ? 'text-amber-800 bg-amber-50 border border-amber-200'
+                                : 'text-[#64748B] bg-[#F4F8FB] border border-[#DCE7F0]'
+                            }`}
                           >
-                            Habis
+                            {isCashierOnly ? 'Pesan di Kasir' : 'Habis'}
                           </button>
                         )}
                       </div>
                     </div>
+
+                    {isMaxReached && (
+                      <p className="text-[11px] font-medium text-amber-700 pt-1 border-t border-[#F1F5F9]">
+                        Stok tinggal 5 porsi, khusus pesan langsung di kasir ya
+                      </p>
+                    )}
+
+                    {isCashierOnly && (
+                      <p className="text-[11px] font-medium text-amber-700 pt-1 border-t border-[#F1F5F9]">
+                        Stok tinggal {availability.stokAktual} porsi, khusus pesan langsung di kasir ya
+                      </p>
+                    )}
                   </article>
                 );
               })}
@@ -1213,38 +1330,57 @@ export function OnlineMenuView({
                   />
                 </div>
 
-                <div className="flex items-center justify-between pt-2 border-t border-[#E6EEF5]">
-                  <span className="text-sm font-medium text-[#0F172A]">Jumlah</span>
-                  <div className="inline-flex items-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() => setDetailQty((q) => Math.max(1, q - 1))}
-                      aria-label="Kurangi jumlah"
-                      className="w-10 h-10 rounded-xl border border-[#CBD9E6] bg-[#F4F8FB] hover:bg-[#E8F7FE] flex items-center justify-center text-[#0F172A]"
-                    >
-                      <Minus className="w-4 h-4" />
-                    </button>
-                    <span className="w-8 text-center font-mono tabular-nums font-bold text-base">
-                      {detailQty}
+                <div className="space-y-2 pt-2 border-t border-[#E6EEF5]">
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm font-medium text-[#0F172A]">
+                      Jumlah
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => setDetailQty((q) => q + 1)}
-                      aria-label="Tambah jumlah"
-                      className="w-10 h-10 rounded-xl border border-[#CBD9E6] bg-[#F4F8FB] hover:bg-[#E8F7FE] flex items-center justify-center text-[#0F172A]"
-                    >
-                      <Plus className="w-4 h-4" />
-                    </button>
+                    <div className="inline-flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setDetailQty((q) => Math.max(1, q - 1))}
+                        aria-label="Kurangi jumlah"
+                        className="w-10 h-10 rounded-xl border border-[#CBD9E6] bg-[#F4F8FB] hover:bg-[#E8F7FE] flex items-center justify-center text-[#0F172A]"
+                      >
+                        <Minus className="w-4 h-4" />
+                      </button>
+                      <span className="w-8 text-center font-mono tabular-nums font-bold text-base">
+                        {detailQty}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={detailQty >= detailRemainingQuota}
+                        onClick={() => {
+                          if (detailQty >= detailRemainingQuota) {
+                            showStockLimitNotice('Stok tinggal 5 porsi, khusus pesan langsung di kasir ya');
+                            return;
+                          }
+                          setDetailQty((q) => Math.min(detailRemainingQuota, q + 1));
+                        }}
+                        aria-label="Tambah jumlah"
+                        className="w-10 h-10 rounded-xl border border-[#CBD9E6] bg-[#F4F8FB] hover:bg-[#E8F7FE] flex items-center justify-center text-[#0F172A] disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        <Plus className="w-4 h-4" />
+                      </button>
+                    </div>
                   </div>
+                  {detailQty >= detailRemainingQuota && (
+                    <p className="text-xs font-medium text-amber-700">
+                      Stok tinggal 5 porsi, khusus pesan langsung di kasir ya
+                    </p>
+                  )}
                 </div>
               </div>
 
               <div className="px-6 py-4 bg-[#F4F8FB] border-t border-[#E6EEF5]">
                 <button
                   type="submit"
-                  className="w-full py-3 px-4 bg-[#00A2E8] hover:bg-[#008AC7] text-white text-sm font-semibold rounded-xl transition-colors flex items-center justify-between"
+                  disabled={detailRemainingQuota <= 0}
+                  className="w-full py-3 px-4 bg-[#00A2E8] hover:bg-[#008AC7] text-white text-sm font-semibold rounded-xl transition-colors flex items-center justify-between disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  <span>Tambah ke Keranjang</span>
+                  <span>
+                    {detailRemainingQuota <= 0 ? 'Pesan di Kasir' : 'Tambah ke Keranjang'}
+                  </span>
                   <span className="font-mono tabular-nums">
                     {formatRupiah(detailUnitTotal * detailQty)}
                   </span>
@@ -1290,20 +1426,29 @@ export function OnlineMenuView({
                 <div className="p-5 rounded-2xl bg-emerald-50 border border-emerald-200 space-y-2 text-emerald-950">
                   <div className="flex items-center gap-2 font-bold text-base text-emerald-800">
                     <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
-                    <span>Pesanan Diterima Kasir</span>
+                    <span>Pesanan Terkirim ke Kasir</span>
                   </div>
                   <p className="text-xs leading-relaxed text-emerald-800">
                     Pesanan atas nama{' '}
                     <span className="font-semibold">{confirmedOrder.customerName}</span> (
                     {confirmedOrder.tableNumber}) telah masuk ke antrean kasir {storeName}.
+                    Silakan lakukan{' '}
+                    <span className="font-semibold">pembayaran langsung di kasir</span>{' '}
+                    dengan menyebutkan nama atau kode antrean Anda.
                   </p>
                 </div>
 
                 <div className="border border-[#E6EEF5] rounded-2xl p-4 space-y-3 text-sm">
                   <div className="flex items-center justify-between text-xs text-[#64748B]">
-                    <span>Nomor Referensi</span>
+                    <span>Nomor Antrean</span>
                     <span className="font-mono font-bold text-[#0F172A]">
                       {confirmedOrder.orderCode}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-xs text-[#64748B]">
+                    <span>Sistem Pembayaran</span>
+                    <span className="font-semibold text-[#0077AD]">
+                      Bayar di Kasir
                     </span>
                   </div>
                   <div className="divide-y divide-[#EAF1F7]">
@@ -1338,11 +1483,35 @@ export function OnlineMenuView({
                       );
                     })}
                   </div>
-                  <div className="pt-3 border-t border-[#E6EEF5] flex items-center justify-between font-bold text-[#0F172A]">
-                    <span>Total Estimasi</span>
-                    <span className="font-mono tabular-nums text-base text-[#0077AD]">
-                      {formatRupiah(confirmedOrder.grandTotal)}
-                    </span>
+                  <div className="pt-3 border-t border-[#E6EEF5] space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between text-[#475569]">
+                      <span>Subtotal</span>
+                      <span className="font-mono tabular-nums">
+                        {formatRupiah(confirmedOrder.subtotal)}
+                      </span>
+                    </div>
+                    {confirmedOrder.serviceAmount > 0 && (
+                      <div className="flex items-center justify-between text-[#475569]">
+                        <span>Service Charge</span>
+                        <span className="font-mono tabular-nums">
+                          {formatRupiah(confirmedOrder.serviceAmount)}
+                        </span>
+                      </div>
+                    )}
+                    {confirmedOrder.pajakAmount > 0 && (
+                      <div className="flex items-center justify-between text-[#475569]">
+                        <span>Pajak</span>
+                        <span className="font-mono tabular-nums">
+                          {formatRupiah(confirmedOrder.pajakAmount)}
+                        </span>
+                      </div>
+                    )}
+                    <div className="pt-2 border-t border-[#E6EEF5] flex items-center justify-between text-sm font-bold text-[#0F172A]">
+                      <span>Total Bayar di Kasir</span>
+                      <span className="font-mono tabular-nums text-base text-[#0077AD]">
+                        {formatRupiah(confirmedOrder.grandTotal)}
+                      </span>
+                    </div>
                   </div>
                 </div>
 
@@ -1389,6 +1558,13 @@ export function OnlineMenuView({
                       );
                       const lineTotal =
                         (Number(item.menu.harga_jual ?? 0) + addOnPerUnit) * item.qty;
+                      const remainingForItem = getRemainingOnlineQuotaForMenu(
+                        item.menu,
+                        cart,
+                        resepMenu,
+                        bahanBaku
+                      );
+                      const atLimit = remainingForItem <= 0;
 
                       return (
                         <div key={item.key} className="py-3.5 first:pt-0 space-y-2">
@@ -1433,9 +1609,10 @@ export function OnlineMenuView({
                               </span>
                               <button
                                 type="button"
+                                disabled={atLimit}
                                 onClick={() => updateCartQty(item.key, 1)}
                                 aria-label="Tambah jumlah"
-                                className="w-8 h-8 rounded-lg border border-[#CBD9E6] bg-[#F4F8FB] hover:bg-[#E8F7FE] flex items-center justify-center"
+                                className="w-8 h-8 rounded-lg border border-[#CBD9E6] bg-[#F4F8FB] hover:bg-[#E8F7FE] flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed"
                               >
                                 <Plus className="w-3.5 h-3.5" />
                               </button>
@@ -1444,6 +1621,12 @@ export function OnlineMenuView({
                               {formatRupiah(lineTotal)}
                             </span>
                           </div>
+
+                          {atLimit && (
+                            <p className="text-[11px] font-medium text-amber-700">
+                              Stok tinggal 5 porsi, khusus pesan langsung di kasir ya
+                            </p>
+                          )}
                         </div>
                       );
                     })}
@@ -1556,9 +1739,22 @@ export function OnlineMenuView({
                       </div>
                     )}
                     <div className="pt-2 border-t border-[#DCE7F0] flex justify-between text-sm font-bold text-[#0F172A]">
-                      <span>Total Estimasi</span>
+                      <span>Total Bayar di Kasir</span>
                       <span className="font-mono tabular-nums text-[#0077AD]">
                         {formatRupiah(cartSummary.grandTotal)}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Pay at Cashier Notice */}
+                  <div className="p-3.5 rounded-xl bg-[#E8F7FE] border border-[#CBEAF9] flex items-start gap-3">
+                    <Banknote className="w-4 h-4 text-[#0077AD] shrink-0 mt-0.5" />
+                    <div className="text-xs leading-relaxed">
+                      <span className="font-semibold text-[#0F172A] block">
+                        Pembayaran di Kasir
+                      </span>
+                      <span className="text-[#475569]">
+                        Pesanan dikirim langsung ke antrean kasir. Silakan lakukan pembayaran di kasir.
                       </span>
                     </div>
                   </div>
@@ -1572,31 +1768,17 @@ export function OnlineMenuView({
 
                 {/* Checkout Actions */}
                 <div className="p-5 bg-[#F4F8FB] border-t border-[#E6EEF5] space-y-2.5">
-                  {!usingSnapshotFallback && (
-                    <button
-                      type="submit"
-                      disabled={submittingOrder}
-                      className="w-full py-3 px-4 bg-[#00A2E8] hover:bg-[#008AC7] text-white text-sm font-semibold rounded-xl transition-colors flex items-center justify-center gap-2 disabled:opacity-60"
-                    >
-                      {submittingOrder && <Loader2 className="w-4 h-4 animate-spin" />}
-                      <span>Kirim Pesanan ke Kasir</span>
-                    </button>
-                  )}
-
-                  {usingSnapshotFallback && whatsappHref && (
-                    <a
-                      href={whatsappHref}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="w-full py-3 px-4 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-xl transition-colors flex items-center justify-center gap-2"
-                    >
-                      <MessageCircle className="w-4 h-4" />
-                      <span>Kirim Pesanan via WhatsApp</span>
-                    </a>
-                  )}
+                  <button
+                    type="submit"
+                    disabled={submittingOrder}
+                    className="w-full py-3 px-4 bg-[#00A2E8] hover:bg-[#008AC7] text-white text-sm font-semibold rounded-xl transition-colors flex items-center justify-center gap-2 disabled:opacity-60"
+                  >
+                    {submittingOrder && <Loader2 className="w-4 h-4 animate-spin" />}
+                    <span>Kirim Pesanan · Bayar di Kasir</span>
+                  </button>
 
                   <div className="grid grid-cols-2 gap-2">
-                    {!usingSnapshotFallback && whatsappHref ? (
+                    {whatsappHref ? (
                       <a
                         href={whatsappHref}
                         target="_blank"
@@ -1606,20 +1788,11 @@ export function OnlineMenuView({
                         <MessageCircle className="w-3.5 h-3.5" />
                         Via WhatsApp
                       </a>
-                    ) : !usingSnapshotFallback ? (
+                    ) : (
                       <div className="py-2.5 px-3 bg-white border border-[#DCE7F0] text-[#94A3B8] text-xs font-medium rounded-xl flex items-center justify-center gap-1.5 whitespace-nowrap">
                         <MessageCircle className="w-3.5 h-3.5" />
                         WA Belum Diatur
                       </div>
-                    ) : (
-                      <button
-                        type="submit"
-                        disabled={submittingOrder}
-                        className="py-2.5 px-3 bg-white hover:bg-[#E8F7FE] text-[#0077AD] border border-[#CBD9E6] text-xs font-semibold rounded-xl transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-60"
-                      >
-                        {submittingOrder && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                        Ke Antrean Kasir
-                      </button>
                     )}
 
                     <button
@@ -1644,6 +1817,16 @@ export function OnlineMenuView({
               </form>
             )}
           </div>
+        </div>
+      )}
+      {/* Toast Notifikasi Batas Stok Online */}
+      {stockNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-20 sm:bottom-6 left-1/2 -translate-x-1/2 z-[60] max-w-[calc(100vw-2rem)] text-center px-4 py-2.5 rounded-xl bg-[#0F172A] text-white text-xs font-semibold shadow-lg border border-white/10"
+        >
+          {stockNotice}
         </div>
       )}
     </div>
